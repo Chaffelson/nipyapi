@@ -2,6 +2,16 @@
 History
 =======
 
+1.9.0 (unreleased)
+-------------------
+
+| NiFi 2.13.0 support
+
+**Supported Versions**
+
+- Bumped the supported and tested NiFi/Registry version from 2.12.0 to 2.13.0 and regenerated the NiFi and Registry API clients against the 2.13.0 OpenAPI specification. New operations are getting and exporting a process group inside a connector's managed flow, and stopping the source components of a process group.
+- Three generated models are removed because the 2.13.0 specification no longer defines them: ``nipyapi.nifi.models.StreamingOutput``, ``nipyapi.registry.models.Link`` and ``nipyapi.registry.models.UriBuilder``. Registry link fields now use typed link models such as ``BucketLink``. No ``nipyapi`` helper used the removed models; code that imports them directly needs updating.
+
 1.8.1 (2026-10-24)
 -------------------
 

@@ -3,7 +3,7 @@ Registry Models
 
 Complete model class reference for Registry APIs.
 
-This reference documents all **94** model classes used by Registry APIs. These classes are automatically cross-referenced from API documentation - click any model type in API documentation to jump directly to its definition here.
+This reference documents all **97** model classes used by Registry APIs. These classes are automatically cross-referenced from API documentation - click any model type in API documentation to jump directly to its definition here.
 
 Model Type Patterns
 --------------------
@@ -47,6 +47,10 @@ All Model Classes
    :show-inheritance:
 
 .. autoclass:: BucketItem
+   :members:
+   :show-inheritance:
+
+.. autoclass:: BucketLink
    :members:
    :show-inheritance:
 
@@ -170,6 +174,10 @@ All Model Classes
    :members:
    :show-inheritance:
 
+.. autoclass:: ExtensionMetadataLinkDocs
+   :members:
+   :show-inheritance:
+
 .. autoclass:: ExtensionRepoArtifact
    :members:
    :show-inheritance:
@@ -186,6 +194,18 @@ All Model Classes
    :members:
    :show-inheritance:
 
+.. autoclass:: ExtensionRepoVersionDownloadLink
+   :members:
+   :show-inheritance:
+
+.. autoclass:: ExtensionRepoVersionExtensionsLink
+   :members:
+   :show-inheritance:
+
+.. autoclass:: ExtensionRepoVersionSha256Link
+   :members:
+   :show-inheritance:
+
 .. autoclass:: ExtensionRepoVersionSummary
    :members:
    :show-inheritance:
@@ -199,10 +219,6 @@ All Model Classes
    :show-inheritance:
 
 .. autoclass:: FormDataContentDisposition
-   :members:
-   :show-inheritance:
-
-.. autoclass:: Link
    :members:
    :show-inheritance:
 
@@ -291,10 +307,6 @@ All Model Classes
    :show-inheritance:
 
 .. autoclass:: Tenant
-   :members:
-   :show-inheritance:
-
-.. autoclass:: UriBuilder
    :members:
    :show-inheritance:
 
