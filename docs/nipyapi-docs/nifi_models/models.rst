@@ -3,7 +3,7 @@ NiFi Models
 
 Complete model class reference for NiFi APIs.
 
-This reference documents all **451** model classes used by NiFi APIs. These classes are automatically cross-referenced from API documentation - click any model type in API documentation to jump directly to its definition here.
+This reference documents all **450** model classes used by NiFi APIs. These classes are automatically cross-referenced from API documentation - click any model type in API documentation to jump directly to its definition here.
 
 Model Type Patterns
 --------------------
@@ -1583,10 +1583,6 @@ All Model Classes
    :show-inheritance:
 
 .. autoclass:: StorageUsageDTO
-   :members:
-   :show-inheritance:
-
-.. autoclass:: StreamingOutput
    :members:
    :show-inheritance:
 
