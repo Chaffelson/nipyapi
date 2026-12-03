@@ -637,6 +637,71 @@ def test_cleanup_with_orphaned_contexts():
         raise
 
 
+def test_cleanup_orphaned_contexts_scoped(fix_pg, fix_context, fix_param_provider):
+    """Orphan cleanup removes the deleted group's unused contexts and nothing else."""
+    import nipyapi
+    from tests import conftest
+
+    params = nipyapi.parameters
+    name = conftest.test_basename + '_scoped_'
+    provider = fix_param_provider.generate(suffix='_scoped')
+    params.fetch_and_apply_parameter_provider(provider)
+    secrets = params.get_parameter_context(
+        provider.component.properties['parameter-group-name'], greedy=False)
+    shared = fix_context.generate(name=name + 'shared')
+    held = fix_context.generate(name=name + 'held')
+    local = params.create_parameter_context(name + 'local', inherited_contexts=[secrets, shared, held])
+    base = fix_context.generate(name=name + 'child_base')
+    child_ctx = params.create_parameter_context(name + 'child', inherited_contexts=[base])
+    unrelated = fix_context.generate(name=name + 'unrelated')
+    holder = params.create_parameter_context(name + 'holder', inherited_contexts=[held])
+    keeper_ctx = params.create_parameter_context(name + 'keeper', inherited_contexts=[shared])
+
+    target = fix_pg.generate(suffix='_scoped_target')
+    child = fix_pg.generate(parent_pg=target, suffix='_scoped_child')
+    keeper = fix_pg.generate(suffix='_scoped_keeper')
+    params.assign_context_to_process_group(target, local.id)
+    params.assign_context_to_process_group(child, child_ctx.id)
+    params.assign_context_to_process_group(keeper, keeper_ctx.id)
+
+    result = ci.cleanup(process_group_id=target.id, delete_orphaned_contexts=True)
+
+    assert result["deleted"] == "true"
+    assert sorted(result["orphaned_contexts_deleted"]) == sorted(
+        [local.component.name, secrets.component.name, child_ctx.component.name, base.component.name])
+
+    def exists(ctx):
+        return params.get_parameter_context(ctx.id, identifier_type="id") is not None
+
+    # Still inherited by a bound context, by an unrelated unused context, or never a candidate.
+    assert all(exists(ctx) for ctx in (shared, held, holder, unrelated, keeper_ctx))
+
+
+def test_cleanup_orphaned_contexts_edge_cases(fix_pg, fix_context):
+    """A group without a context deletes no contexts; with delete_parameter_context both flags combine."""
+    import nipyapi
+    from tests import conftest
+
+    params = nipyapi.parameters
+    name = conftest.test_basename + '_edge_'
+    unrelated = fix_context.generate(name=name + 'unrelated')
+    bare = fix_pg.generate(suffix='_edge_bare')
+    result = ci.cleanup(process_group_id=bare.id, delete_orphaned_contexts=True)
+    assert result["orphaned_contexts_deleted"] == []
+    assert params.get_parameter_context(unrelated.id, identifier_type="id") is not None
+
+    base = fix_context.generate(name=name + 'base')
+    local = params.create_parameter_context(name + 'local', inherited_contexts=[base])
+    target = fix_pg.generate(suffix='_edge_target')
+    params.assign_context_to_process_group(target, local.id)
+    target = nipyapi.canvas.get_process_group(target.id, "id")
+    result = ci.cleanup(
+        process_group_id=target.id, delete_parameter_context=True, delete_orphaned_contexts=True)
+    assert result["parameter_context_deleted"] == "true"
+    assert result["orphaned_contexts_deleted"] == [base.component.name]
+    assert params.get_parameter_context(base.id, identifier_type="id") is None
+
+
 def test_revert_flow_missing_pg_id():
     """Test revert_flow without process_group_id raises error."""
     old_val = os.environ.pop("NIFI_PROCESS_GROUP_ID", None)
@@ -2483,3 +2548,102 @@ def test_ado_ensure_registry_idempotent(fix_ado_reg_client):
     assert second.id == first.id
     assert second.component.properties["OAuth2 Access Token Provider"] == first_oauth
     assert second.component.properties["Web Client Service"] == first_web
+
+
+# =============================================================================
+# apply_parameter_provider
+# =============================================================================
+
+
+PROVIDER_ENV_VARS = (
+    "NIFI_PARAMETER_PROVIDER",
+    "NIFI_PROVIDER_GROUPS",
+    "NIFI_PROVIDER_PARAMETERS",
+    "NIFI_PROVIDER_SENSITIVITY",
+    "NIFI_PROCESS_GROUP_ID",
+    "NIFI_PROVIDER_MAPPINGS",
+)
+
+
+def test_apply_parameter_provider_validation():
+    """Missing or inconsistent arguments raise before any NiFi call."""
+    with patch.dict(os.environ):
+        for var in PROVIDER_ENV_VARS:
+            os.environ.pop(var, None)
+        with pytest.raises(ValueError, match="provider is required"):
+            ci.apply_parameter_provider()
+        with pytest.raises(ValueError, match="process_group_id and mappings"):
+            ci.apply_parameter_provider(provider="p", process_group_id="pg")
+        with pytest.raises(ValueError, match="process_group_id and mappings"):
+            ci.apply_parameter_provider(provider="p", mappings='{"a": "b"}')
+        with pytest.raises(ValueError, match="Invalid JSON in mappings"):
+            ci.apply_parameter_provider(provider="p", process_group_id="pg", mappings="{")
+        with pytest.raises(ValueError, match="exactly one group"):
+            ci.apply_parameter_provider(
+                provider="p", group_names='["a", "b"]', process_group_id="pg",
+                mappings='{"x": "y"}')
+        with pytest.raises(ValueError, match="exactly one group"):
+            ci.apply_parameter_provider(provider="p", process_group_id="pg", mappings='{"x": "y"}')
+        with pytest.raises(ValueError, match="process_group_id and mappings"):
+            ci.apply_parameter_provider(provider="p", process_group_id="pg", mappings="{}")
+        with pytest.raises(ValueError, match="mappings must be a JSON object"):
+            ci.apply_parameter_provider(
+                provider="p", process_group_id="pg", mappings='{"a": 1}')
+        with pytest.raises(ValueError, match="mappings must be a JSON object"):
+            ci.apply_parameter_provider(provider="p", process_group_id="pg", mappings='["a"]')
+        with pytest.raises(ValueError, match="parameter_names must be a JSON list"):
+            ci.apply_parameter_provider(provider="p", parameter_names='["a", 1]')
+        with pytest.raises(ValueError, match="Invalid JSON in group_names"):
+            ci.apply_parameter_provider(provider="p", group_names="a,b")
+        os.environ["NIFI_PARAMETER_PROVIDER"] = ""
+        with pytest.raises(ValueError, match="provider is required"):
+            ci.apply_parameter_provider()
+
+
+def test_apply_parameter_provider_unknown_group(fix_param_provider):
+    """An unknown group is reported as unknown, and nothing is applied."""
+    provider = fix_param_provider.generate(suffix="_ci_unknown")
+    with pytest.raises(ValueError, match=r"Unknown parameter groups: \['missing'\]"):
+        ci.apply_parameter_provider(
+            provider=provider.id, group_names='["missing"]', process_group_id="pg",
+            mappings='{"x": "HOME"}')
+
+
+def test_apply_parameter_provider_apply_only(fix_param_provider):
+    """Applies the provider from environment settings and reports names, never values."""
+    import nipyapi
+
+    provider = fix_param_provider.generate(
+        suffix="_ci", properties={"include-environment-variables": "HOME,PATH"})
+    group = provider.component.properties["parameter-group-name"]
+    env = {"NIFI_PARAMETER_PROVIDER": provider.id, "NIFI_PROVIDER_PARAMETERS": '["HOME"]'}
+    with patch.dict(os.environ, env):
+        result = ci.apply_parameter_provider()
+    assert result == {"provider": provider.component.name, "groups_applied": group,
+                      "parameters_applied": "HOME"}
+    context = nipyapi.parameters.get_parameter_context(group, greedy=False)
+    assert [item.parameter.name for item in context.component.parameters] == ["HOME"]
+
+
+def test_apply_parameter_provider_connect(fix_param_provider, fix_pg, fix_context):
+    """Applies, then inherits the applied context into the group's context with aliases."""
+    import nipyapi
+
+    params = nipyapi.parameters
+    provider = fix_param_provider.generate(suffix="_ci_connect")
+    group = provider.component.properties["parameter-group-name"]
+    local = fix_context.generate(name=group + "_local")
+    pg = fix_pg.generate(suffix="_ci_connect")
+    params.assign_context_to_process_group(pg, local.id)
+    result = ci.apply_parameter_provider(
+        provider=provider.component.name, group_names=f'["{group}"]',
+        process_group_id=pg.id, mappings='{"home_alias": "HOME"}')
+    assert result["groups_applied"] == group
+    assert result["process_group_id"] == pg.id
+    assert result["parameter_context"] == local.component.name
+    assert result["aliases"] == "home_alias"
+    live = params.get_parameter_context(local.id, identifier_type="id")
+    assert [ref.component.name for ref in live.component.inherited_parameter_contexts] == [group]
+    alias = next(item.parameter for item in live.component.parameters
+                 if item.parameter.name == "home_alias")
+    assert alias.sensitive is True

@@ -552,6 +552,54 @@ def test_apply_parameter_provider_nothing_to_apply(fix_param_provider, caplog):
     assert parameters.get_parameter_context(group, greedy=False) is not None
 
 
+def test_apply_parameter_provider_parameter_names(fix_param_provider):
+    """Only named parameters are applied; a later apply with fewer names removes the rest."""
+    provider = fix_param_provider.generate(properties={'include-environment-variables': 'HOME,PATH'})
+    group = provider.component.properties['parameter-group-name']
+
+    def applied():
+        context = parameters.get_parameter_context(group, greedy=False)
+        return sorted(item.parameter.name for item in context.component.parameters)
+
+    request = parameters.fetch_and_apply_parameter_provider(provider, parameter_names=['HOME', 'PATH'])
+    assert request.complete and not request.failure_reason
+    assert applied() == ['HOME', 'PATH']
+    parameters.fetch_and_apply_parameter_provider(provider, parameter_names='HOME')
+    assert applied() == ['HOME']
+    fetched = parameters.fetch_parameter_provider(provider)
+    parameters.apply_parameter_provider(provider, [group], fetch_result=fetched)
+    assert applied() == ['HOME', 'PATH']
+
+
+def test_apply_parameter_provider_parameter_names_validation(fix_param_provider, monkeypatch):
+    """Invalid parameter_names raise before anything is submitted."""
+    nifi = conftest.nipyapi.nifi
+    provider = fix_param_provider.generate()
+    fetched = parameters.fetch_parameter_provider(provider)
+    fetched.component.parameter_group_configurations = [
+        nifi.ParameterGroupConfigurationEntity(group_name='one', parameter_sensitivities={'a': None, 'b': None}),
+        nifi.ParameterGroupConfigurationEntity(group_name='two', parameter_sensitivities={'c': None}),
+    ]
+    submitted = []
+    monkeypatch.setattr(nifi.ParameterProvidersApi, 'submit_apply_parameters',
+                        lambda *args, **kwargs: submitted.append(kwargs))
+
+    def apply(**kwargs):
+        return parameters.apply_parameter_provider(provider, fetch_result=fetched, **kwargs)
+
+    with pytest.raises(ValueError, match=r"Unknown parameters in parameter_names: \['missing'\]"):
+        apply(parameter_names=['a', 'missing'])
+    with pytest.raises(ValueError, match='parameter_names must not be empty'):
+        apply(parameter_names=[])
+    with pytest.raises(TypeError, match='parameter_names'):
+        apply(parameter_names=[1])
+    with pytest.raises(ValueError, match=r"stage none of parameter_names: \['two'\]"):
+        apply(group_names=['one', 'two'], parameter_names=['a'])
+    with pytest.raises(ValueError, match=r"sensitivities not in parameter_names: \['b'\]"):
+        apply(group_names=['one'], parameter_names=['a'], sensitivities={'b': 'SENSITIVE'})
+    assert not submitted
+
+
 def test_create_parameter_context(fix_context):
     c1 = fix_context.generate(name=conftest.test_parameter_context_name)
     assert isinstance(c1, ParameterContextEntity)
@@ -616,6 +664,39 @@ def test_list_orphaned_contexts(fix_context):
     # All returned contexts should have no bound process groups
     for ctx in orphans:
         assert not ctx.component.bound_process_groups
+
+
+def test_list_orphaned_contexts_excludes_inherited(fix_inherited_context_hierarchy, fix_context):
+    """Contexts inherited by a bound context are in use; unbound chains are orphaned."""
+    hierarchy = fix_inherited_context_hierarchy
+    # An unbound chain: nothing binds the top, so both members are unused
+    base = fix_context.generate(name=conftest.test_basename + '_orphan_base')
+    top = parameters.create_parameter_context(
+        conftest.test_basename + '_orphan_top', inherited_contexts=[base]
+    )
+    orphan_ids = [ctx.id for ctx in parameters.list_orphaned_contexts()]
+    assert hierarchy.parent_ctx.id not in orphan_ids
+    assert hierarchy.child_ctx.id not in orphan_ids
+    assert top.id in orphan_ids
+    assert base.id in orphan_ids
+    # Inheritors come first so the list can be deleted in order
+    assert orphan_ids.index(top.id) < orphan_ids.index(base.id)
+    parameters.delete_parameter_context(top)
+
+
+def test_list_orphaned_contexts_shared_base_order(fix_context):
+    """Two orphans inheriting one base both come before it, in name order."""
+    base = fix_context.generate(name=conftest.test_basename + '_order_base')
+    second = parameters.create_parameter_context(
+        conftest.test_basename + '_order_b', inherited_contexts=[base])
+    first = parameters.create_parameter_context(
+        conftest.test_basename + '_order_a', inherited_contexts=[base])
+    ids = [ctx.id for ctx in parameters.list_orphaned_contexts() if ctx.id in {base.id, first.id, second.id}]
+    assert ids == [first.id, second.id, base.id]
+    for ctx in parameters.list_orphaned_contexts():
+        if ctx.id in ids:
+            parameters.delete_parameter_context(ctx)
+    assert parameters.get_parameter_context(base.id, identifier_type='id') is None
 
 
 def test_delete_parameter_context(fix_context):
