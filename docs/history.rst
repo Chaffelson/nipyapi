@@ -21,6 +21,11 @@ History
 
 - **ci.cleanup(delete_orphaned_contexts=True)**: a context inherited by another orphaned context could be attempted first, rejected by NiFi with ``409 Conflict``, logged as a warning and left behind. Contexts are now deleted inheritors first.
 
+**Breaking Changes**
+
+- **Python 3.9 and 3.10 are no longer supported.** Both have reached end of life upstream. NiPyAPI now requires Python 3.11 or later and is tested on 3.11 to 3.15. Users on 3.9 or 3.10 should stay on NiPyAPI 1.8.x.
+- Raised the minimum ``urllib3`` to 2.8.0 and ``requests`` to 2.33.0, the first releases that fix their open security advisories.
+
 **Supported Versions**
 
 - Bumped the supported and tested NiFi/Registry version from 2.12.0 to 2.13.0 and regenerated the NiFi and Registry API clients against the 2.13.0 OpenAPI specification. New operations are getting and exporting a process group inside a connector's managed flow, and stopping the source components of a process group.

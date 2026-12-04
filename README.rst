@@ -213,7 +213,7 @@ NiFi Version Support
 Python Support
 --------------
 
-| **Python 3.9-12 supported**, though other versions may work.
+| **Python 3.11-3.15 supported**, though other versions may work.
 | **Python2 is no longer supported** as of the NiPyAPI 1.0 release, please use the 0.x branch for Python2 projects.
 | OSX M1 chips have been known to have had various issues with Requests and Certificates, as did Python 3.10.
 

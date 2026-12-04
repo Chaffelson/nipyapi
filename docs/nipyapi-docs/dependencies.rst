@@ -11,10 +11,10 @@ These dependencies are automatically installed when you install NiPyAPI:
 
 **Core HTTP Stack:**
 
-- ``certifi>=2023.7.22`` - SSL certificate verification
+- ``certifi>=2026.10.19`` - SSL certificate verification
 - ``pysocks>=1.7.1`` - SOCKS proxy support
-- ``requests>=2.18`` - Primary HTTP client for API communication
-- ``urllib3>=1.26,<3`` - HTTP client backend and connection pooling
+- ``requests>=2.33.0`` - Primary HTTP client for API communication
+- ``urllib3>=2.8.0,<3`` - HTTP client backend and connection pooling
 
 **Utilities:**
 

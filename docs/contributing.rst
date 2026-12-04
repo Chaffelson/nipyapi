@@ -64,7 +64,7 @@ Ready to contribute? Here's how to set up `nipyapi` for local development.
 
     $ git clone git@github.com:Chaffelson/nipyapi.git
 
-3. Create and activate a Python 3.9+ virtual environment (venv or uv), then install dev extras::
+3. Create and activate a Python 3.11+ virtual environment (venv or uv), then install dev extras::
 
     # using venv
     $ python -m venv .venv && source .venv/bin/activate
