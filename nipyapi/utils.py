@@ -48,6 +48,7 @@ __all__ = [
     "getenv",
     "getenv_bool",
     "parse_bool",
+    "parse_json",
     "resolve_relative_paths",
     "format_timestamp",
 ]
@@ -1026,6 +1027,44 @@ def parse_bool(value, default=None):  # pylint: disable=too-many-return-statemen
 
     # For other types, use Python's truthiness
     return bool(value)
+
+
+def parse_json(value, label, expected_type):
+    """
+    Parse a CLI or environment value given as JSON.
+
+    fire passes a JSON argument either already parsed or as a string, and
+    environment variables are always strings. Strings are parsed; other values
+    pass through. Either way the result must be of expected_type.
+
+    Args:
+        value: The value to parse (str, parsed value, or None)
+        label (str): Argument name used in error messages
+        expected_type (dict or list): The type the result must be
+
+    Returns:
+        The parsed value, or None if value is None or an empty string
+
+    Raises:
+        ValueError: The string is not valid JSON, or the result is not expected_type
+
+    Example::
+
+        >>> parse_json('{"a": "1"}', "parameters", dict)  # {'a': '1'}
+        >>> parse_json(["a"], "names", list)  # ['a'] (passthrough)
+        >>> parse_json(None, "names", list)  # None
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON in {label}: {e}") from e
+    if not isinstance(value, expected_type):
+        kind = "object with key-value pairs" if expected_type is dict else expected_type.__name__
+        raise ValueError(f"{label} must be a JSON {kind}")
+    return value
 
 
 def getenv_bool(name: str, default: Optional[bool] = None) -> Optional[bool]:

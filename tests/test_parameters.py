@@ -571,18 +571,17 @@ def test_apply_parameter_provider_parameter_names(fix_param_provider):
     assert applied() == ['HOME', 'PATH']
 
 
-def test_apply_parameter_provider_parameter_names_validation(fix_param_provider, monkeypatch):
-    """Invalid parameter_names raise before anything is submitted."""
+def test_apply_parameter_provider_parameter_names_validation(fix_param_provider):
+    """Invalid parameter_names raise before anything is applied."""
     nifi = conftest.nipyapi.nifi
     provider = fix_param_provider.generate()
     fetched = parameters.fetch_parameter_provider(provider)
+    one = conftest.test_basename + '_names_one'
+    two = conftest.test_basename + '_names_two'
     fetched.component.parameter_group_configurations = [
-        nifi.ParameterGroupConfigurationEntity(group_name='one', parameter_sensitivities={'a': None, 'b': None}),
-        nifi.ParameterGroupConfigurationEntity(group_name='two', parameter_sensitivities={'c': None}),
+        nifi.ParameterGroupConfigurationEntity(group_name=one, parameter_sensitivities={'a': None, 'b': None}),
+        nifi.ParameterGroupConfigurationEntity(group_name=two, parameter_sensitivities={'c': None}),
     ]
-    submitted = []
-    monkeypatch.setattr(nifi.ParameterProvidersApi, 'submit_apply_parameters',
-                        lambda *args, **kwargs: submitted.append(kwargs))
 
     def apply(**kwargs):
         return parameters.apply_parameter_provider(provider, fetch_result=fetched, **kwargs)
@@ -593,11 +592,13 @@ def test_apply_parameter_provider_parameter_names_validation(fix_param_provider,
         apply(parameter_names=[])
     with pytest.raises(TypeError, match='parameter_names'):
         apply(parameter_names=[1])
-    with pytest.raises(ValueError, match=r"stage none of parameter_names: \['two'\]"):
-        apply(group_names=['one', 'two'], parameter_names=['a'])
+    with pytest.raises(ValueError, match=rf"stage none of parameter_names: \['{two}'\]"):
+        apply(group_names=[one, two], parameter_names=['a'])
     with pytest.raises(ValueError, match=r"sensitivities not in parameter_names: \['b'\]"):
-        apply(group_names=['one'], parameter_names=['a'], sensitivities={'b': 'SENSITIVE'})
-    assert not submitted
+        apply(group_names=[one], parameter_names=['a'], sensitivities={'b': 'SENSITIVE'})
+    # An apply would have created a context for each group
+    assert parameters.get_parameter_context(one, greedy=False) is None
+    assert parameters.get_parameter_context(two, greedy=False) is None
 
 
 def test_create_parameter_context(fix_context):

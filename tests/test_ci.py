@@ -2587,12 +2587,9 @@ def test_apply_parameter_provider_validation():
         with pytest.raises(ValueError, match="process_group_id and mappings"):
             ci.apply_parameter_provider(provider="p", process_group_id="pg", mappings="{}")
         with pytest.raises(ValueError, match="mappings must be a JSON object"):
-            ci.apply_parameter_provider(
-                provider="p", process_group_id="pg", mappings='{"a": 1}')
-        with pytest.raises(ValueError, match="mappings must be a JSON object"):
             ci.apply_parameter_provider(provider="p", process_group_id="pg", mappings='["a"]')
         with pytest.raises(ValueError, match="parameter_names must be a JSON list"):
-            ci.apply_parameter_provider(provider="p", parameter_names='["a", 1]')
+            ci.apply_parameter_provider(provider="p", parameter_names='"a"')
         with pytest.raises(ValueError, match="Invalid JSON in group_names"):
             ci.apply_parameter_provider(provider="p", group_names="a,b")
         os.environ["NIFI_PARAMETER_PROVIDER"] = ""

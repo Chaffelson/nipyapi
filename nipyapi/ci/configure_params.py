@@ -2,7 +2,6 @@
 configure_params - set parameter values on a process group.
 """
 
-import json
 import logging
 import os
 from typing import Any, Dict, Optional, Union
@@ -38,15 +37,7 @@ def configure_params(
     if not parameters:
         raise ValueError("parameters is required (or set NIFI_PARAMETERS)")
 
-    # Parse JSON string if provided
-    if isinstance(parameters, str):
-        try:
-            parameters = json.loads(parameters)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON in parameters: {e}") from e
-
-    if not isinstance(parameters, dict):
-        raise ValueError("parameters must be a JSON object with key-value pairs")
+    parameters = nipyapi.utils.parse_json(parameters, "parameters", dict)
 
     log.info("Configuring %d parameter(s) on %s", len(parameters), process_group_id)
 

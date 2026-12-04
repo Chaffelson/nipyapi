@@ -1,6 +1,5 @@
 """Apply a parameter provider and optionally connect it to a process group."""
 
-import json
 import logging
 import os
 from typing import Optional
@@ -51,6 +50,9 @@ def apply_parameter_provider(
         ValueError: Missing or inconsistent arguments, invalid JSON, or the errors
             raised by fetch_and_apply_parameter_provider and
             connect_parameter_provider_group.
+        TypeError: Names or mappings of the wrong type, raised by
+            fetch_and_apply_parameter_provider and connect_parameter_provider_group.
+            Mappings are checked when connecting, after the apply.
 
     Example::
 
@@ -69,13 +71,17 @@ def apply_parameter_provider(
     """
     # Get from environment if not provided
     provider = provider or os.environ.get("NIFI_PARAMETER_PROVIDER")
-    group_names = _parse_names(group_names or os.environ.get("NIFI_PROVIDER_GROUPS"), "group_names")
-    parameter_names = _parse_names(
-        parameter_names or os.environ.get("NIFI_PROVIDER_PARAMETERS"), "parameter_names"
+    group_names = nipyapi.utils.parse_json(
+        group_names or os.environ.get("NIFI_PROVIDER_GROUPS"), "group_names", list
+    )
+    parameter_names = nipyapi.utils.parse_json(
+        parameter_names or os.environ.get("NIFI_PROVIDER_PARAMETERS"), "parameter_names", list
     )
     sensitivity = sensitivity or os.environ.get("NIFI_PROVIDER_SENSITIVITY") or "SENSITIVE"
     process_group_id = process_group_id or os.environ.get("NIFI_PROCESS_GROUP_ID")
-    mappings = _parse_mappings(mappings or os.environ.get("NIFI_PROVIDER_MAPPINGS"))
+    mappings = nipyapi.utils.parse_json(
+        mappings or os.environ.get("NIFI_PROVIDER_MAPPINGS"), "mappings", dict
+    )
 
     if not provider:
         raise ValueError("provider is required (or set NIFI_PARAMETER_PROVIDER)")
@@ -91,16 +97,14 @@ def apply_parameter_provider(
         sensitivity=sensitivity,
         parameter_names=parameter_names,
     )
+    # The response lists every staged group and parameter, not only those applied
     groups = [
         group
         for group in request.parameter_provider.parameter_group_configurations or []
         if group_names is None or group.group_name in group_names
     ]
-    applied = {
-        name
-        for group in groups
-        for name in group.parameter_sensitivities or {}
-        if parameter_names is None or name in parameter_names
+    applied = parameter_names or {
+        name for group in groups for name in group.parameter_sensitivities or {}
     }
     result = {
         "provider": request.parameter_provider.name,
@@ -119,34 +123,3 @@ def apply_parameter_provider(
         result["parameter_context"] = update.parameter_context.name
         result["aliases"] = ", ".join(sorted(mappings))
     return result
-
-
-def _parse_names(value, label):
-    """Parse a JSON list of names; an empty value stays None."""
-    if not value:
-        return None
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON in {label}: {e}") from e
-    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
-        raise ValueError(f"{label} must be a JSON list of names")
-    return value
-
-
-def _parse_mappings(value):
-    """Parse a JSON object of local parameter name to provider parameter name."""
-    if not value:
-        return None
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON in mappings: {e}") from e
-    if not isinstance(value, dict) or not all(
-        isinstance(name, str) and name and isinstance(source, str) and source
-        for name, source in value.items()
-    ):
-        raise ValueError("mappings must be a JSON object of local name to provider name")
-    return value or None

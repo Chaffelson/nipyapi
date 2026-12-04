@@ -16,6 +16,7 @@ History
 
 - **apply_parameter_provider / fetch_and_apply_parameter_provider**: new ``parameter_names`` argument applies only the named parameters from each selected group. NiFi applies exactly the parameters sent, so on a synchronized context a parameter left out of a later apply is removed. Unknown names, an empty list, and a selected group that stages none of the names raise ``ValueError`` before anything is applied.
 - **nipyapi ci apply_parameter_provider**: new CI command that fetches and applies a parameter provider, optionally limited to named groups and parameters, and can connect the applied context to a process group with ``connect_parameter_provider_group`` aliases.
+- **utils.parse_json()**: parses a CLI or environment argument given as JSON and checks its type. ``nipyapi ci configure_params``, ``configure_inherited_params`` and ``apply_parameter_provider`` use it. The error messages of ``configure_params`` and ``configure_inherited_params`` are unchanged.
 
 **Bug Fixes**
 

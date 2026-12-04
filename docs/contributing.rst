@@ -201,6 +201,21 @@ Alternative approaches (when ``parse_bool()`` is not suitable):
 * Return structured results and let the caller decide (preferred)
 * Use ``--noflag`` syntax (fire's native boolean negation): ``nipyapi foo bar --noflag``
 
+**CLI JSON Parameters**
+
+``fire`` passes a JSON argument such as ``--parameters '{"a": "1"}'`` either already parsed
+or as a string, and environment variables are always strings. Use
+``nipyapi.utils.parse_json()`` to accept both and check the type::
+
+    from nipyapi.utils import parse_json
+
+    def my_function(parameters=None):
+        parameters = parse_json(parameters or os.environ.get("NIFI_PARAMETERS"), "parameters", dict)
+
+It returns ``None`` for an unset or empty value and raises ``ValueError`` naming the
+argument for invalid JSON or the wrong type. Leave checks on the contents to the
+library function that receives the value.
+
 **Example section format** - the blank line after ``Example::`` is required::
 
     def my_function():

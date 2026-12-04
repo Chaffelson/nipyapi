@@ -1,6 +1,5 @@
 """Configure parameters across inherited parameter contexts."""
 
-import json
 import logging
 import os
 from typing import Any, Dict, Optional, Union
@@ -96,15 +95,7 @@ def configure_inherited_params(
             "(or set NIFI_PARAMETERS or NIFI_PARAMETERS_FILE)"
         )
 
-    # Parse JSON string if provided
-    if isinstance(parameters, str):
-        try:
-            parameters = json.loads(parameters)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON in parameters: {e}") from e
-
-    if not isinstance(parameters, dict):
-        raise ValueError("parameters must be a JSON object with key-value pairs")
+    parameters = nipyapi.utils.parse_json(parameters, "parameters", dict)
 
     log.info(
         "Configuring %d parameter(s) on %s (dry_run=%s)",

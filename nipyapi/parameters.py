@@ -209,16 +209,20 @@ def fetch_parameter_provider(provider, greedy=True, identifier_type="auto", refr
         raise
 
 
+def _name_list(names, label):
+    """Return names as a list; a single name becomes a one-item list."""
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        raise TypeError(f"{label} must be a name or a list of names")
+    return names
+
+
 def _select_parameter_groups(provider, group_names):
     groups = provider.component.parameter_group_configurations or []
     if group_names is None:
         return groups
-    if isinstance(group_names, str):
-        group_names = [group_names]
-    if not isinstance(group_names, (list, tuple)) or not all(
-        isinstance(name, str) for name in group_names
-    ):
-        raise TypeError("group_names must be a name or a list of names")
+    group_names = _name_list(group_names, "group_names")
     missing = set(group_names) - {group.group_name for group in groups}
     if missing:
         raise ValueError(f"Unknown parameter groups: {sorted(missing)}")
@@ -229,13 +233,7 @@ def _select_parameter_names(groups, parameter_names, overrides):
     """Validate parameter_names against the selected groups; None means all."""
     if parameter_names is None:
         return None
-    if isinstance(parameter_names, str):
-        parameter_names = [parameter_names]
-    if not isinstance(parameter_names, (list, tuple)) or not all(
-        isinstance(name, str) for name in parameter_names
-    ):
-        raise TypeError("parameter_names must be a name or a list of names")
-    names = set(parameter_names)
+    names = set(_name_list(parameter_names, "parameter_names"))
     if not names:
         raise ValueError("parameter_names must not be empty")
     staged = {group.group_name: set(group.parameter_sensitivities or {}) for group in groups}
