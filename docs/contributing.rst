@@ -121,7 +121,7 @@ When contributing to NiPyAPI, watch out for these frequent pitfalls:
 **Installation & Environment**
 
 * **Bracket quoting in zsh**: Running ``pip install -e .[dev]`` fails in zsh due to glob expansion. Always use quotes: ``pip install -e ".[dev]"`` or use ``make dev-install``.
-* **Wrong Python version**: Project supports Python 3.9-3.12. Using 3.8 (end of life) or 3.13+ (untested) may cause compatibility issues.
+* **Wrong Python version**: Project supports Python 3.11-3.15. Using 3.10 or earlier (end of life) or newer untested versions may cause compatibility issues.
 * **Missing virtual environment**: Always activate a virtual environment before installing dependencies to avoid polluting system Python.
 
 **Testing**

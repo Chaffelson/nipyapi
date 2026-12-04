@@ -2,10 +2,10 @@
 History
 =======
 
-1.9.0 (2026-12-03)
+1.9.0 (2026-12-04)
 -------------------
 
-| NiFi 2.13.0 support, include-only parameter provider apply, scoped orphan context cleanup
+| NiFi 2.13.0 support, Python 3.11+ required, include-only parameter provider apply, scoped orphan context cleanup
 
 **Behaviour Changes**
 

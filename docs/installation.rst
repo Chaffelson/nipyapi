@@ -7,7 +7,7 @@ Installation
 Requirements
 ------------
 
-- **Python**: 3.9 or higher
+- **Python**: 3.11 or higher
 - **Apache NiFi**: 2.0.0 or higher (for target NiFi instances)
 - **Apache NiFi Registry**: 2.0.0 or higher (optional, for local versioning features)
 - **Docker Desktop**: Optional, for local development and testing with provided profiles
