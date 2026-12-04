@@ -481,6 +481,14 @@ Stop and optionally delete a process group.
     # Full cleanup including parameter context
     nipyapi ci cleanup --process_group_id PG_ID --delete_parameter_context --force
 
+    # Also delete the contexts this group used, once nothing else uses them
+    nipyapi ci cleanup --process_group_id PG_ID --delete_orphaned_contexts
+
+``--delete_orphaned_contexts`` considers the contexts bound to the process group and its
+descendant groups, and the contexts they inherit. After the group is deleted it removes
+those that are no longer bound and that no other context inherits, deleting inheriting
+contexts first. Contexts unrelated to the group are never deleted.
+
 **Parameters:**
 
 ================================  ==========================================  ====================================
@@ -490,10 +498,12 @@ Parameter                         Description                                 En
 ``--stop_only``                   Only stop, don't delete                     ``NIFI_STOP_ONLY``
 ``--force``                       Force deletion with queued FlowFiles        ``NIFI_FORCE_DELETE``
 ``--delete_parameter_context``    Also delete the parameter context           ``NIFI_DELETE_PARAMETER_CONTEXT``
+``--delete_orphaned_contexts``    Also delete the group's unused contexts     ``NIFI_DELETE_ORPHANED_CONTEXTS``
 ``--disable_controllers``         Disable controllers (default: true)         ``NIFI_DISABLE_CONTROLLERS``
 ================================  ==========================================  ====================================
 
-**Returns:** ``stopped``, ``deleted``, ``process_group_name``, ``parameter_context_deleted``
+**Returns:** ``stopped``, ``deleted``, ``process_group_name``, ``parameter_context_deleted``,
+``orphaned_contexts_deleted``
 
 list_flows
 ------------
@@ -559,6 +569,50 @@ Upload an asset file to a process group.
     nipyapi ci upload_asset --process_group_id PG_ID --file_path /path/to/asset.jar
 
 **Returns:** ``uploaded``, ``asset_id``, ``asset_name``
+
+apply_parameter_provider
+------------------------
+
+Fetch and apply a parameter provider, and optionally connect the applied context to a
+process group. When connecting, the process group's bound context inherits the applied
+context, and each mapping becomes a local sensitive parameter that references the
+provider parameter.
+
+.. code-block:: console
+
+    # Apply one parameter from a provider group
+    nipyapi ci apply_parameter_provider \
+        --provider "Snowflake Secrets" \
+        --group_names '["MY_DB.MY_SCHEMA"]' \
+        --parameter_names '["DB_PASSWORD"]'
+
+    # Apply and connect to the parameter context of a flow
+    nipyapi ci apply_parameter_provider \
+        --provider "Snowflake Secrets" \
+        --group_names '["MY_DB.MY_SCHEMA"]' \
+        --process_group_id PG_ID \
+        --mappings '{"Database Password": "DB_PASSWORD"}'
+
+NiFi applies exactly the parameters named: on a synchronized context, a parameter left
+out of a later apply is removed from the context.
+
+**Parameters:**
+
+=============================  ============================================  ================================
+Parameter                      Description                                   Environment Variable
+=============================  ============================================  ================================
+``--provider``                 Parameter provider name or ID                 ``NIFI_PARAMETER_PROVIDER``
+``--group_names``              Groups to apply (JSON list)                   ``NIFI_PROVIDER_GROUPS``
+``--parameter_names``          Parameters to apply (JSON list; default all)  ``NIFI_PROVIDER_PARAMETERS``
+``--sensitivity``              Default sensitivity (default: SENSITIVE)      ``NIFI_PROVIDER_SENSITIVITY``
+``--process_group_id``         Group to connect (needs ``--mappings``)       ``NIFI_PROCESS_GROUP_ID``
+``--mappings``                 JSON object: local name to provider name      ``NIFI_PROVIDER_MAPPINGS``
+=============================  ============================================  ================================
+
+Connecting needs exactly one group in ``--group_names``.
+
+**Returns:** ``provider``, ``groups_applied``, ``parameters_applied``, and when connected
+``process_group_id``, ``parameter_context``, ``aliases``. Parameter values are never returned.
 
 resolve_git_ref
 ---------------

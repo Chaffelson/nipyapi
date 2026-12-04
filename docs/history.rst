@@ -2,10 +2,25 @@
 History
 =======
 
-1.9.0 (unreleased)
+1.9.0 (2026-12-04)
 -------------------
 
-| NiFi 2.13.0 support
+| NiFi 2.13.0 support, Python 3.11+ required, include-only parameter provider apply, scoped orphan context cleanup
+
+**Behaviour Changes**
+
+- **ci.cleanup(delete_orphaned_contexts=True)**: now deletes only the parameter contexts the deleted process group used: those bound to it or to its descendant groups, and the contexts they inherit, once nothing else uses them. Previously it deleted every unbound parameter context on the instance, including contexts unrelated to the group. A group with no parameter context now deletes no contexts. A context that another context still inherits is kept.
+- **list_orphaned_contexts**: the list is now in deletion order. Each context comes before every context it inherits, and otherwise contexts are ordered by name. Which contexts are listed is unchanged; NiFi already reports a context inherited by a bound context as bound.
+
+**New Features**
+
+- **apply_parameter_provider / fetch_and_apply_parameter_provider**: new ``parameter_names`` argument applies only the named parameters from each selected group. NiFi applies exactly the parameters sent, so on a synchronized context a parameter left out of a later apply is removed. Unknown names, an empty list, and a selected group that stages none of the names raise ``ValueError`` before anything is applied.
+- **nipyapi ci apply_parameter_provider**: new CI command that fetches and applies a parameter provider, optionally limited to named groups and parameters, and can connect the applied context to a process group with ``connect_parameter_provider_group`` aliases.
+- **utils.parse_json()**: parses a CLI or environment argument given as JSON and checks its type. ``nipyapi ci configure_params``, ``configure_inherited_params`` and ``apply_parameter_provider`` use it. The error messages of ``configure_params`` and ``configure_inherited_params`` are unchanged.
+
+**Bug Fixes**
+
+- **ci.cleanup(delete_orphaned_contexts=True)**: a context inherited by another orphaned context could be attempted first, rejected by NiFi with ``409 Conflict``, logged as a warning and left behind. Contexts are now deleted inheritors first.
 
 **Breaking Changes**
 
@@ -16,6 +31,11 @@ History
 
 - Bumped the supported and tested NiFi/Registry version from 2.12.0 to 2.13.0 and regenerated the NiFi and Registry API clients against the 2.13.0 OpenAPI specification. New operations are getting and exporting a process group inside a connector's managed flow, and stopping the source components of a process group.
 - Three generated models are removed because the 2.13.0 specification no longer defines them: ``nipyapi.nifi.models.StreamingOutput``, ``nipyapi.registry.models.Link`` and ``nipyapi.registry.models.UriBuilder``. Registry link fields now use typed link models such as ``BucketLink``. No ``nipyapi`` helper used the removed models; code that imports them directly needs updating.
+
+**Infrastructure**
+
+- Raised the minimum ``certifi`` to 2026.10.19 so installs pick up a current CA bundle, and updated the development lockfile (``virtualenv`` 21.14.9).
+- Generated client files no longer carry the OpenAPI spec version in their header, so a NiFi version bump only changes the files whose API changed. The version is still reported by the generated ``configuration.py``.
 
 1.8.1 (2026-10-24)
 -------------------

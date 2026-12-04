@@ -771,6 +771,40 @@ class TestParseBool:
         assert utils.parse_bool([]) is False
 
 
+class TestParseJson:
+    """Tests for the parse_json utility function."""
+
+    def test_string_is_parsed(self):
+        """JSON strings are parsed to the expected type."""
+        assert utils.parse_json('{"a": "1"}', 'parameters', dict) == {'a': '1'}
+        assert utils.parse_json('["a", "b"]', 'names', list) == ['a', 'b']
+
+    def test_parsed_value_passthrough(self):
+        """Values fire has already parsed pass through unchanged."""
+        assert utils.parse_json({'a': 1}, 'parameters', dict) == {'a': 1}
+        assert utils.parse_json(['a'], 'names', list) == ['a']
+        assert utils.parse_json({}, 'parameters', dict) == {}
+
+    def test_none_and_empty_string_return_none(self):
+        """An unset value or empty environment variable is None."""
+        assert utils.parse_json(None, 'names', list) is None
+        assert utils.parse_json('', 'names', list) is None
+
+    def test_invalid_json_raises(self):
+        """Invalid JSON names the argument."""
+        with pytest.raises(ValueError, match='Invalid JSON in parameters'):
+            utils.parse_json('{', 'parameters', dict)
+
+    def test_wrong_type_raises(self):
+        """A result of the wrong type names the argument and expected type."""
+        with pytest.raises(ValueError, match='parameters must be a JSON object with key-value pairs'):
+            utils.parse_json('["a"]', 'parameters', dict)
+        with pytest.raises(ValueError, match='names must be a JSON list'):
+            utils.parse_json('"a"', 'names', list)
+        with pytest.raises(ValueError, match='names must be a JSON list'):
+            utils.parse_json({'a': 1}, 'names', list)
+
+
 class TestSetEndpoint:
     """Test class for set_endpoint function."""
 

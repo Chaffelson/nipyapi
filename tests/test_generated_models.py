@@ -100,7 +100,7 @@ def test_deserialize_parameter_provider_fetch_response(payload):
 
 def test_affected_component_accepts_stateless_group():
     # NiFi returns STATELESS_GROUP for components in stateless process groups;
-    # the 2.12.0 entity enum omits it (NIFI-16464), restored by augmentation
+    # the entity enum includes it from NiFi 2.13.0 (NIFI-16464)
     entity = AffectedComponentEntity(reference_type="STATELESS_GROUP")
     assert entity.reference_type == "STATELESS_GROUP"
 

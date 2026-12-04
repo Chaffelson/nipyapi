@@ -209,20 +209,45 @@ def fetch_parameter_provider(provider, greedy=True, identifier_type="auto", refr
         raise
 
 
+def _name_list(names, label):
+    """Return names as a list; a single name becomes a one-item list."""
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        raise TypeError(f"{label} must be a name or a list of names")
+    return names
+
+
 def _select_parameter_groups(provider, group_names):
     groups = provider.component.parameter_group_configurations or []
     if group_names is None:
         return groups
-    if isinstance(group_names, str):
-        group_names = [group_names]
-    if not isinstance(group_names, (list, tuple)) or not all(
-        isinstance(name, str) for name in group_names
-    ):
-        raise TypeError("group_names must be a name or a list of names")
+    group_names = _name_list(group_names, "group_names")
     missing = set(group_names) - {group.group_name for group in groups}
     if missing:
         raise ValueError(f"Unknown parameter groups: {sorted(missing)}")
     return [group for group in groups if group.group_name in group_names]
+
+
+def _select_parameter_names(groups, parameter_names, overrides):
+    """Validate parameter_names against the selected groups; None means all."""
+    if parameter_names is None:
+        return None
+    names = set(_name_list(parameter_names, "parameter_names"))
+    if not names:
+        raise ValueError("parameter_names must not be empty")
+    staged = {group.group_name: set(group.parameter_sensitivities or {}) for group in groups}
+    unknown = names.difference(*staged.values())
+    if unknown:
+        raise ValueError(f"Unknown parameters in parameter_names: {sorted(unknown)}")
+    # Sending a group no parameters would clear its synchronized context.
+    empty = sorted(name for name, group_names in staged.items() if not names & group_names)
+    if empty:
+        raise ValueError(f"Selected groups stage none of parameter_names: {empty}")
+    outside = set(overrides) - names
+    if outside:
+        raise ValueError(f"Parameters in sensitivities not in parameter_names: {sorted(outside)}")
+    return names
 
 
 # pylint: disable-next=too-many-arguments,too-many-positional-arguments,too-many-locals
@@ -236,6 +261,7 @@ def apply_parameter_provider(
     greedy=True,
     identifier_type="auto",
     refresh=True,
+    parameter_names=None,
 ):
     """Apply selected staged groups and wait for the completed request.
 
@@ -253,6 +279,11 @@ def apply_parameter_provider(
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name".
         refresh (bool): Refresh the provider before the operation. Defaults to True.
+        parameter_names (list[str] or str): Parameters to apply in each selected group;
+            None (default) applies every staged parameter. Each name must be staged in a
+            selected group, and each selected group must stage at least one of them.
+            NiFi applies exactly the parameters sent: on a synchronized context, a
+            parameter left out of a later apply is removed from the context.
 
     Returns:
         ParameterProviderApplyParametersRequestDTO: Completed request including affected
@@ -292,6 +323,7 @@ def apply_parameter_provider(
     unknown = set(overrides).difference(*[group.parameter_sensitivities or {} for group in groups])
     if unknown:
         raise ValueError(f"Unknown parameters in sensitivities: {sorted(unknown)}")
+    names = _select_parameter_names(groups, parameter_names, overrides)
     configurations = [
         nipyapi.nifi.ParameterGroupConfigurationEntity(
             group_name=group.group_name,
@@ -299,6 +331,7 @@ def apply_parameter_provider(
             parameter_sensitivities={
                 name: overrides.get(name, value or sensitivity)
                 for name, value in (group.parameter_sensitivities or {}).items()
+                if names is None or name in names
             },
             synchronized=(
                 synchronized if synchronized is not None else group.synchronized is not False
@@ -342,6 +375,7 @@ def fetch_and_apply_parameter_provider(
     greedy=True,
     identifier_type="auto",
     refresh=True,
+    parameter_names=None,
 ):
     """Fetch provider parameters and apply the selected groups.
 
@@ -355,6 +389,8 @@ def fetch_and_apply_parameter_provider(
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name".
         refresh (bool): Refresh the provider before the operation. Defaults to True.
+        parameter_names (list[str] or str): Parameters to apply; see
+            apply_parameter_provider.
 
     Returns:
         ParameterProviderApplyParametersRequestDTO: Completed apply request.
@@ -379,6 +415,7 @@ def fetch_and_apply_parameter_provider(
         synchronized=synchronized,
         fetch_result=fetched,
         refresh=refresh,
+        parameter_names=parameter_names,
     )
 
 
@@ -400,11 +437,39 @@ def list_orphaned_contexts():
     An orphaned context is one that exists but has no process groups
     referencing it. These may be safe to delete after cleanup operations.
 
+    NiFi reports a context inherited by a bound context as bound to that
+    context's process groups, so an indirectly attached context is not orphaned.
+
+    The list is in deletion order: each context comes before every context it
+    inherits, and otherwise contexts are ordered by name. NiFi refuses to delete
+    a context that another context still inherits.
+
     Returns:
         list(ParameterContextEntity): Contexts with no bound process groups
     """
     all_contexts = list_all_parameter_contexts()
-    return [ctx for ctx in all_contexts if not ctx.component.bound_process_groups]
+    return _order_for_deletion(
+        [ctx for ctx in all_contexts if not ctx.component.bound_process_groups]
+    )
+
+
+def _order_for_deletion(contexts):
+    """Order contexts so each comes before every listed context it inherits, else by name."""
+    inheritors = {ctx.id: set() for ctx in contexts}
+    for ctx in contexts:
+        for ref in ctx.component.inherited_parameter_contexts or []:
+            if ref.id in inheritors:
+                inheritors[ref.id].add(ctx.id)
+    pending = sorted(contexts, key=lambda ctx: (ctx.component.name, ctx.id))
+    ordered = []
+    done = set()
+    while pending:
+        # NiFi rejects inheritance cycles; keep any remaining contexts in name order.
+        ready = [ctx for ctx in pending if inheritors[ctx.id] <= done] or pending
+        ordered += ready
+        done.update(ctx.id for ctx in ready)
+        pending = [ctx for ctx in pending if ctx.id not in done]
+    return ordered
 
 
 @exception_handler(404, None)

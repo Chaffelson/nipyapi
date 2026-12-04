@@ -39,11 +39,11 @@ def cleanup(
             Env: NIFI_DELETE_PARAMETER_CONTEXT (default: false)
             WARNING: Only use if you're certain no other process groups share
             this context (e.g., Openflow connectors share contexts).
-        delete_orphaned_contexts: After deletion, also delete any parameter
-            contexts that are no longer bound to any process groups.
-            Env: NIFI_DELETE_ORPHANED_CONTEXTS (default: false)
-            This is safer than delete_parameter_context as it only removes
-            contexts that are definitely unused.
+        delete_orphaned_contexts: After deletion, also delete the parameter contexts
+            this group and its descendant groups used, and the contexts they inherit,
+            when nothing else still uses them. A context that is still bound, or that
+            another context still inherits, is kept. Contexts unrelated to this group
+            are never deleted. Env: NIFI_DELETE_ORPHANED_CONTEXTS (default: false)
         disable_controllers: Disable controller services after stopping.
             Env: NIFI_DISABLE_CONTROLLERS (default: true)
 
@@ -160,6 +160,9 @@ def cleanup(
         param_ctx_name = process_group.component.parameter_context.component.name
         log.debug("Will delete parameter context: %s", param_ctx_name)
 
+    # Contexts this group and its descendants use, collected before deletion
+    candidates = _context_candidates(process_group_id) if delete_orphaned_contexts else set()
+
     # Delete process group
     log.debug("Deleting process group...")
     nipyapi.canvas.delete_process_group(process_group, force=force)
@@ -177,12 +180,12 @@ def cleanup(
         except Exception as e:
             log.warning("Could not delete parameter context: %s", e)
 
-    # Delete orphaned contexts if requested (safer than delete_parameter_context)
+    # Delete the group's contexts that nothing uses any more (safer than delete_parameter_context)
     orphaned_deleted = []
     if delete_orphaned_contexts:
         try:
-            orphaned = nipyapi.parameters.list_orphaned_contexts()
-            log.debug("Found %d orphaned parameter contexts", len(orphaned))
+            orphaned = _unused_candidates(candidates)
+            log.debug("Found %d unused parameter contexts from this group", len(orphaned))
             for ctx in orphaned:
                 try:
                     ctx_name = ctx.component.name
@@ -202,3 +205,41 @@ def cleanup(
         "parameter_context_deleted": str(param_ctx_deleted).lower(),
         "orphaned_contexts_deleted": orphaned_deleted,
     }
+
+
+def _context_candidates(process_group_id):
+    """IDs of contexts bound to the group or its descendants, and all they inherit."""
+    pending = [
+        pg.component.parameter_context.id
+        for pg in nipyapi.canvas.list_all_process_groups(process_group_id)
+        if pg.component.parameter_context
+    ]
+    found = set()
+    while pending:
+        ctx_id = pending.pop()
+        if ctx_id in found:
+            continue
+        found.add(ctx_id)
+        ctx = nipyapi.parameters.get_parameter_context(ctx_id, identifier_type="id")
+        if ctx:
+            pending += [ref.id for ref in ctx.component.inherited_parameter_contexts or []]
+    return found
+
+
+def _unused_candidates(candidates):
+    """Orphaned candidates that no other orphaned context inherits, in deletion order."""
+    orphaned = nipyapi.parameters.list_orphaned_contexts()
+    unused = {ctx.id for ctx in orphaned if ctx.id in candidates}
+    # NiFi reports a context inherited by a bound context as bound, so only an orphaned
+    # context being kept can still inherit a candidate (deleting it would return 409).
+    changed = True
+    while changed:
+        changed = False
+        for ctx in orphaned:
+            if ctx.id in unused:
+                continue
+            for ref in ctx.component.inherited_parameter_contexts or []:
+                if ref.id in unused:
+                    unused.discard(ref.id)
+                    changed = True
+    return [ctx for ctx in orphaned if ctx.id in unused]

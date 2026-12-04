@@ -22,6 +22,7 @@ Profile resolution:
     3. Fall back to development examples if neither available
 """
 
+from .apply_parameter_provider import apply_parameter_provider
 from .change_flow_version import change_flow_version
 from .cleanup import cleanup
 from .commit_flow import commit_flow
@@ -76,4 +77,5 @@ __all__ = [
     "upload_nar",
     "delete_nar",
     "verify_config",
+    "apply_parameter_provider",
 ]

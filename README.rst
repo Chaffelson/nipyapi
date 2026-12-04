@@ -204,7 +204,7 @@ Background and Documentation
 NiFi Version Support
 --------------------
 
-| **NiPyAPI 1.x targets Apache NiFi 2.x and NiFi Registry 2.x** (tested against 2.7.2).
+| **NiPyAPI 1.x targets Apache NiFi 2.x and NiFi Registry 2.x** (tested against 2.13.0).
 | **For NiFi 1.x compatibility**, please use NiPyAPI 0.x branch or pin nipyapi < 1.0.0.
 | **Breaking changes** exist between 0.x and 1.x - see ``docs/migration.rst`` for upgrade guidance.
 | **Docker profiles require Docker Desktop** with sufficient memory (recommend 4GB+ for NiFi).

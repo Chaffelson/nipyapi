@@ -121,7 +121,7 @@ When contributing to NiPyAPI, watch out for these frequent pitfalls:
 **Installation & Environment**
 
 * **Bracket quoting in zsh**: Running ``pip install -e .[dev]`` fails in zsh due to glob expansion. Always use quotes: ``pip install -e ".[dev]"`` or use ``make dev-install``.
-* **Wrong Python version**: Project supports Python 3.9-3.12. Using 3.8 (end of life) or 3.13+ (untested) may cause compatibility issues.
+* **Wrong Python version**: Project supports Python 3.11-3.15. Using 3.10 or earlier (end of life) or newer untested versions may cause compatibility issues.
 * **Missing virtual environment**: Always activate a virtual environment before installing dependencies to avoid polluting system Python.
 
 **Testing**
@@ -200,6 +200,21 @@ Alternative approaches (when ``parse_bool()`` is not suitable):
 
 * Return structured results and let the caller decide (preferred)
 * Use ``--noflag`` syntax (fire's native boolean negation): ``nipyapi foo bar --noflag``
+
+**CLI JSON Parameters**
+
+``fire`` passes a JSON argument such as ``--parameters '{"a": "1"}'`` either already parsed
+or as a string, and environment variables are always strings. Use
+``nipyapi.utils.parse_json()`` to accept both and check the type::
+
+    from nipyapi.utils import parse_json
+
+    def my_function(parameters=None):
+        parameters = parse_json(parameters or os.environ.get("NIFI_PARAMETERS"), "parameters", dict)
+
+It returns ``None`` for an unset or empty value and raises ``ValueError`` naming the
+argument for invalid JSON or the wrong type. Leave checks on the contents to the
+library function that receives the value.
 
 **Example section format** - the blank line after ``Example::`` is required::
 
