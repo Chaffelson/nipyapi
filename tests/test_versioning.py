@@ -1028,3 +1028,21 @@ def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_gi
     # Cleanup: delete PG and contexts
     canvas.delete_process_group(pg, force=True)
     _cleanup_param_inheritance_contexts()
+
+
+def test_deploy_git_registry_flow_with_name(fix_deployed_git_flow_shared):
+    """The deployed group takes the requested name instead of the flow's."""
+    shared = fix_deployed_git_flow_shared
+    pg_name = conftest.test_basename + '_deploy_named'
+    pg = versioning.deploy_git_registry_flow(
+        registry_client_id=shared.client.id,
+        bucket_id=shared.bucket_id,
+        flow_id=shared.flow_id,
+        parent_id=canvas.get_root_pg_id(),
+        location=(600, 600),
+        name=pg_name,
+    )
+    try:
+        assert pg.component.name == pg_name
+    finally:
+        canvas.delete_process_group(pg, force=True)

@@ -638,6 +638,7 @@ def deploy_git_registry_flow(
     version=None,
     branch=None,
     parameter_context_handling=None,
+    name=None,
 ):
     """
     Deploy a flow from a Git-based registry to the NiFi canvas.
@@ -662,6 +663,9 @@ def deploy_git_registry_flow(
             Valid values are 'KEEP_EXISTING' (reuse existing context by name)
             or 'REPLACE' (create new context with numbered suffix).
             If None, NiFi defaults to 'KEEP_EXISTING'.
+        name (str, optional): Name for the deployed Process Group. NiFi ignores
+            a name in the create body, so the group is renamed after deploy;
+            the rename keeps it UP_TO_DATE. If None, keeps the flow's name.
 
     Returns:
         :class:`~nipyapi.nifi.models.ProcessGroupEntity`: The newly deployed
@@ -746,7 +750,10 @@ def deploy_git_registry_flow(
         }
         if parameter_context_handling is not None:
             api_kwargs["parameter_context_handling_strategy"] = parameter_context_handling
-        return nipyapi.nifi.ProcessGroupsApi().create_process_group(**api_kwargs)
+        pg = nipyapi.nifi.ProcessGroupsApi().create_process_group(**api_kwargs)
+    if name is not None:
+        pg = nipyapi.canvas.update_process_group(pg, {"name": name})
+    return pg
 
 
 def update_git_flow_ver(
