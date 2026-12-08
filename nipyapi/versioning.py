@@ -30,6 +30,7 @@ __all__ = [
     "get_registry_client",
     "ensure_registry_client",
     "update_registry_client",
+    "verify_registry_client",
     # Git-based Registry Functions (GitHub, GitLab, Bitbucket, Azure DevOps)
     "list_git_registry_buckets",
     "get_git_registry_bucket",
@@ -454,6 +455,53 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
                 pass
         # Re-raise the original exception if we can't handle it
         raise e
+
+
+def verify_registry_client(client, properties=None, greedy=True, identifier_type="auto"):
+    """Verify a Registry Client's configuration.
+
+    Verification validates the properties and then runs the client type's own
+    verification steps, which may contact external systems (a GitHub client
+    authenticates to GitHub). NiFi overlays the given properties on the live
+    configuration, so pass only the overrides to test. Read each step's
+    outcome: the request's failure_reason stays None when steps fail.
+
+    Args:
+        client (FlowRegistryClientEntity or str): Client entity, ID, or name.
+        properties (dict): Optional property overrides to verify.
+        greedy (bool): Allow partial name matching.
+        identifier_type (str): "auto", "id", or "name".
+
+    Returns:
+        list[ConfigVerificationResultDTO]: Verification results. Each has
+        verification_step_name, outcome ("SUCCESSFUL"/"FAILED"/"SKIPPED"),
+        and explanation.
+
+    Raises:
+        ValueError: Lookup fails, or the request fails or times out.
+    """
+    live = nipyapi.utils.resolve_entity(
+        client,
+        get_registry_client,
+        nipyapi.nifi.FlowRegistryClientEntity,
+        strict=True,
+        greedy=greedy,
+        identifier_type=identifier_type,
+    )
+    body = nipyapi.nifi.VerifyConfigRequestEntity(
+        request=nipyapi.nifi.VerifyConfigRequestDTO(
+            component_id=live.id,
+            properties=properties or {},
+        )
+    )
+    api = nipyapi.nifi.ControllerApi()
+    return nipyapi.canvas._run_verification_request(  # pylint: disable=protected-access
+        live.id,
+        body,
+        api.submit_registry_client_config_verification_request,
+        api.get_registry_client_verification_request,
+        api.delete_registry_client_verification_request,
+    )
 
 
 # =============================================================================

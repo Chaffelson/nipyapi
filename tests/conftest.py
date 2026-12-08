@@ -60,6 +60,7 @@ test_ver_export_filename = test_basename + "_ver_flow_export"
 test_parameter_context_name = test_basename + "_parameter_context"
 test_ssl_controller_name = test_basename + "_ssl_controller"
 test_git_registry_client_name = test_basename + "_git_reg_client"
+test_github_registry_client_type = "org.apache.nifi.github.GitHubFlowRegistryClient"
 test_param_provider_name = test_basename + "_param_provider"
 test_param_provider_type = "org.apache.nifi.parameter.EnvironmentVariableParameterProvider"
 test_controller_name = test_basename + "_cs"
@@ -942,10 +943,9 @@ def fixture_git_registry_client(request):
     if not token:
         pytest.skip("GH_REGISTRY_TOKEN not set - skipping git registry tests")
 
-    class Dummy:
-        def __init__(self):
-            self._client = None
+    created = []
 
+    class Dummy:
         def generate(self, suffix=''):
             # Clean up any existing client with same name
             client_name = test_git_registry_client_name + suffix
@@ -955,9 +955,9 @@ def fixture_git_registry_client(request):
                     nipyapi.versioning.delete_registry_client(client)
 
             # Create client pointing to nipyapi-actions test flows
-            self._client = nipyapi.versioning.create_registry_client(
+            client = nipyapi.versioning.create_registry_client(
                 name=client_name,
-                reg_type='org.apache.nifi.github.GitHubFlowRegistryClient',
+                reg_type=test_github_registry_client_type,
                 description='Test client for git registry functions',
                 properties={
                     'GitHub API URL': 'https://api.github.com/',
@@ -969,9 +969,21 @@ def fixture_git_registry_client(request):
                     'Default Branch': 'main'
                 }
             )
-            return self._client
+            created.append(client)
+            return client
 
-    request.addfinalizer(remove_test_git_registry_clients)
+    def cleanup():
+        # Only this test's clients: the shared deployed-flow fixture's client,
+        # with the same name prefix, is still tracked by a process group.
+        if SKIP_TEARDOWN:
+            return
+        for client in created:
+            try:
+                nipyapi.versioning.delete_registry_client(client)
+            except Exception:
+                pass  # Client may already be deleted
+
+    request.addfinalizer(cleanup)
     return Dummy()
 
 

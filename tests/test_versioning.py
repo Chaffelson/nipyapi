@@ -1046,3 +1046,11 @@ def test_deploy_git_registry_flow_with_name(fix_deployed_git_flow_shared):
         assert pg.component.name == pg_name
     finally:
         canvas.delete_process_group(pg, force=True)
+
+
+def test_verify_registry_client(fix_git_reg_client):
+    """Returns NiFi's verification step results for the client."""
+    client = fix_git_reg_client.generate('_verify')
+    results = versioning.verify_registry_client(client.component.name)
+    assert results
+    assert all(isinstance(r, nifi.ConfigVerificationResultDTO) for r in results)
