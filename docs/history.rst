@@ -2,6 +2,41 @@
 History
 =======
 
+1.10.0 (unreleased)
+-------------------
+
+| Parameter provider lifecycle helpers, bulk purge, idempotent controller and registry client helpers, NAR coordinate checks
+
+**Behaviour Changes**
+
+- **purge_connection**: now returns the completed ``DropRequestDTO`` instead of ``True``, deletes its finished drop request, and waits up to ``config.long_max_wait`` instead of ``config.short_max_wait``. ``delete_connection(purge=True)``, ``delete_process_group(force=True)`` and ``ci.purge_flowfiles`` call it, so they inherit the longer wait, the deleted drop request and ``ValueError`` on a failed drop. The output of ``ci.purge_flowfiles`` is unchanged.
+- **purge_process_group**: now returns a list of completed ``DropRequestDTO``, one per connection, instead of ``[{connection_id: 'True'}]``. Each request's ``uri`` names its connection.
+- **ensure_management_controller**: an unchanged service is no longer disabled and re-enabled, and an enabled one is not re-enabled. A requested sensitive property still counts as a change, because it reads back masked, so a call that passes one still rewrites the service. An existing service of another type now raises ``ValueError``; previously the properties were applied to it. Several installed versions of the type with no ``bundle`` now raise ``ValueError``; previously they raised ``AssertionError``.
+- **Controller service waits**: ``delete_controller``, ``schedule_controller`` and ``schedule_all_controllers`` now wait up to ``config.long_max_wait`` instead of a fixed 15 or 30 seconds.
+- **update_registry_client**: sends only the requested properties. Previously it sent every property it read back. See Bug Fixes.
+- **ensure_registry_client**: matches the name exactly; previously a partial match was accepted and the first match used. Several clients with the name, or an existing client of another type, now raise ``ValueError`` and nothing is changed. ``reg_type`` defaults to NiFi Registry, so ensuring an existing Git client now needs ``reg_type``; ``ci.ensure_registry`` always passes it. REST errors during the lookup now raise; previously they were swallowed and a create was attempted.
+
+**New Features**
+
+- **Parameter providers**: new ``create_parameter_provider``, ``ensure_parameter_provider``, ``delete_parameter_provider`` and ``verify_parameter_provider``. ``ensure_parameter_provider`` matches the name exactly and writes only on change. ``delete_parameter_provider`` defaults to an exact match, and with ``delete_contexts=True`` deletes the provider's contexts first, inheritors first, refusing while anything else uses one.
+- **set_inherited_parameter_contexts**: new ``append`` and ``remove`` modes. A context's own parameters take precedence, then inherited contexts in order.
+- **purge_process_group(bulk=True)**: drops FlowFiles from every connection in the group and its child groups with one request, returned as a one-item list.
+- **ensure_controller**: gets or creates a process-group controller service by exact name, writing only on change. Both controller ensures take a ``bundle`` to choose between installed versions of a type.
+- **deploy_git_registry_flow**: new ``name`` argument names the deployed process group.
+- **verify_registry_client**: runs NiFi's verification for a flow registry client and returns the step results.
+- **extensions.read_nar_coordinate**: reads a NAR's Maven coordinate from its manifest. ``upload_nar`` has a new ``skip_existing`` argument that returns an installed NAR with the same coordinate and SHA-256 digest instead of re-uploading it.
+- **utils.wait_for_validation**: waits until a component's ``validation_status`` is no longer ``VALIDATING``.
+- **utils.needs_property_write**: reports whether writing the requested properties would change a component; a requested sensitive property always counts.
+- **utils.wait_for_request**: new ``request_attr`` and ``complete_attr`` arguments name the request and completion fields.
+- **ci.list_flows**: each process group now reports ``registry_id``, ``bucket_id``, ``flow_id``, ``running_count`` and ``stopped_count``.
+
+**Bug Fixes**
+
+- **update_registry_client**: an update that did not resend the token stored NiFi's masked ``********`` as the token, so a working GitHub client then failed with ``401``. Direct callers were affected; ``ci.ensure_registry`` resends the token and was not.
+- **purge_connection**: the failure path raised ``AttributeError`` instead of ``ValueError``, and finished drop requests were left on the server.
+- **ensure_registry_client**: the partial name match could update a differently named client such as ``prod_old``, or delete it when a NiFi Registry URI differed.
+- **verify_controller / verify_processor docstrings**: verification runs the type's own steps after property validation, and some of them connect to external systems. The docstrings said it never did.
+
 1.9.0 (2026-12-04)
 -------------------
 
