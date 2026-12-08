@@ -80,6 +80,10 @@ Or via CLI:
 
 The function returns only after the NAR is fully installed and ready to deploy components from.
 
+Re-uploading an installed coordinate replaces the NAR and reloads the components
+using it. Pass ``skip_existing=True`` to return the installed NAR instead when
+its coordinate and SHA-256 digest match.
+
 ``read_nar_coordinate()`` reads a NAR's coordinate from its manifest without
 uploading it, for example to look it up with ``get_nar_by_coordinate()`` first.
 
@@ -491,7 +495,7 @@ Extensions Module Functions
      - Get NAR with component type details
    * - ``get_nar_by_coordinate(group, artifact, version)``
      - Find NAR by Maven coordinates
-   * - ``upload_nar(file_path, timeout=120)``
+   * - ``upload_nar(file_path, timeout=120, skip_existing=False)``
      - Upload NAR and wait for installation
    * - ``read_nar_coordinate(file_path)``
      - Read a NAR's Maven coordinate from its manifest

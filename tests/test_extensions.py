@@ -9,6 +9,7 @@ Test classes are organized to maximize fixture reuse:
 - TestProcessorMissingNar: Isolated class for destructive NAR deletion tests
 """
 
+import hashlib
 import os
 import tempfile
 
@@ -207,6 +208,51 @@ class TestReadNarCoordinate:
         """A file_path that does not exist raises FileNotFoundError."""
         with pytest.raises(FileNotFoundError):
             nipyapi.extensions.read_nar_coordinate(str(tmp_path / "missing.nar"))
+
+
+class TestUploadNarSkipExisting:
+    """Tests for upload_nar(skip_existing=True)."""
+
+    def test_skip_existing_identical(self, fix_test_nar, monkeypatch):
+        """An installed NAR with the same coordinate and bytes is returned without uploading."""
+        nar_path = fix_test_nar(version="0.0.1")
+        nar = nipyapi.extensions.upload_nar(nar_path)
+        try:
+            # A same-bytes re-upload changes nothing visible on the server, so
+            # fail the upload API if it is called at all
+            def fail_upload(*args, **kwargs):
+                raise AssertionError("upload API should not be called")
+
+            monkeypatch.setattr(nipyapi.nifi.ControllerApi, "upload_nar", fail_upload)
+            skipped = nipyapi.extensions.upload_nar(nar_path, skip_existing=True)
+            assert skipped.identifier == nar.identifier
+        finally:
+            nipyapi.extensions.delete_nar(nar.identifier, force=True)
+
+    def test_skip_existing_rebuilt(self, fix_test_nar):
+        """A NAR with an installed coordinate but different bytes is uploaded."""
+        nar = nipyapi.extensions.upload_nar(fix_test_nar(version="0.0.1"))
+        try:
+            rebuilt_path = fix_test_nar(version="0.0.1", valid=False)
+            with open(rebuilt_path, "rb") as f:
+                rebuilt_digest = hashlib.sha256(f.read()).hexdigest()
+            assert rebuilt_digest != nar.digest  # precondition: the bytes differ
+            rebuilt = nipyapi.extensions.upload_nar(rebuilt_path, skip_existing=True)
+            assert rebuilt.digest == rebuilt_digest
+        finally:
+            # Whichever upload is installed now holds the coordinate
+            installed = nipyapi.extensions.get_nar_by_coordinate(
+                nar.coordinate.group, nar.coordinate.artifact, nar.coordinate.version)
+            if installed:
+                nipyapi.extensions.delete_nar(installed.identifier, force=True)
+
+    def test_skip_existing_not_installed(self, fix_test_nar):
+        """A NAR whose coordinate is not installed is uploaded."""
+        nar = nipyapi.extensions.upload_nar(fix_test_nar(version="0.0.1"), skip_existing=True)
+        try:
+            assert nipyapi.extensions.get_nar(nar.identifier)
+        finally:
+            nipyapi.extensions.delete_nar(nar.identifier, force=True)
 
 
 class TestNarWithNoProcessors:
