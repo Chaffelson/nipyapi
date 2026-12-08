@@ -2497,7 +2497,7 @@ def delete_controller(controller, force=False, refresh=True, greedy=True, identi
     del_test = nipyapi.utils.wait_to_complete(
         _del_cont,
         controller.id,
-        nipyapi_max_wait=15,
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
         nipyapi_delay=nipyapi.config.short_retry_delay,
     )
     if not del_test:
@@ -2652,7 +2652,7 @@ def schedule_controller(controller, scheduled, refresh=False, greedy=True, ident
         controller.id,
         target_state,
         nipyapi_delay=nipyapi.config.short_retry_delay,
-        nipyapi_max_wait=15,
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
     )
     if state_test:
         return get_controller(controller.id, "id")
@@ -2726,7 +2726,7 @@ def schedule_all_controllers(pg_id, scheduled, strict=False):
     state_complete = nipyapi.utils.wait_to_complete(
         _all_controllers_in_state,
         nipyapi_delay=nipyapi.config.short_retry_delay,
-        nipyapi_max_wait=30,
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
     )
     if not state_complete:
         raise ValueError(f"Timed out waiting for controllers to reach state {target_state}")
