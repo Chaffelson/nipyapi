@@ -1680,31 +1680,23 @@ def purge_connection(con_id):
         con_id (str): The UUID of the Connection to be purged
 
     Returns:
-        :class:`~nipyapi.nifi.models.DropRequestEntity`: The status reporting object for the drop
-        request.
+        :class:`~nipyapi.nifi.models.DropRequestDTO`: The completed drop
+            request, deleted from the server once finished.
+
+    Raises:
+        ValueError: Timeout or the drop request's failure_reason.
 
     """
-
-    def _autumn_leaves(con_id_, drop_request_):
-        test_obj = (
-            nipyapi.nifi.FlowFileQueuesApi()
-            .get_drop_request(con_id_, drop_request_.drop_request.id)
-            .drop_request
-        )
-        if not test_obj.finished:
-            return False
-        if test_obj.failure_reason:
-            raise ValueError(
-                "Unable to complete drop request{0}, error was {1}".format(
-                    test_obj, test_obj.drop_request.failure_reason
-                )
-            )
-        return True
-
+    api = nipyapi.nifi.FlowFileQueuesApi()
     with nipyapi.utils.rest_exceptions():
-        drop_req = nipyapi.nifi.FlowFileQueuesApi().create_drop_request(con_id)
-    assert isinstance(drop_req, nipyapi.nifi.DropRequestEntity)
-    return nipyapi.utils.wait_to_complete(_autumn_leaves, con_id, drop_req)
+        drop_id = api.create_drop_request(con_id).drop_request.id
+    return nipyapi.utils.wait_for_request(
+        lambda: api.get_drop_request(con_id, drop_id),
+        lambda: api.remove_drop_request(con_id, drop_id),
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
+        request_attr="drop_request",
+        complete_attr="finished",
+    )
 
 
 def list_flowfiles(connection, limit=100):
@@ -2024,7 +2016,7 @@ def peek_flowfiles(connection, limit=1):
     return result
 
 
-def purge_process_group(process_group, stop=False, greedy=True, identifier_type="auto"):
+def purge_process_group(process_group, stop=False, greedy=True, identifier_type="auto", bulk=False):
     """
     Purges the connections in a given Process Group of FlowFiles, and
     optionally stops it first
@@ -2036,14 +2028,19 @@ def purge_process_group(process_group, stop=False, greedy=True, identifier_type=
         greedy (bool): For name lookup, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifier:
             "auto" (default) detects UUID vs name, "id" or "name" to force.
+        bulk (bool): If True, drop FlowFiles from every connection in the
+            Process Group and its child groups with one request.
 
     Returns:
-        (list[dict{ID:True|False}]): Result set. A list of Dicts of
-    Connection IDs mapped to True or False for success of each connection
+        (list[DropRequestDTO]): The completed drop requests, each deleted from
+            the server once finished: one per connection, or with bulk=True a
+            single request for the whole group with aggregate counts. Each
+            request's uri names the connection or group it emptied.
 
     Raises:
         TypeError: If process_group is not a string or ProcessGroupEntity.
-        ValueError: If process group not found or multiple matches found.
+        ValueError: If process group not found or multiple matches found,
+            or a drop request fails.
 
     """
     process_group = nipyapi.utils.resolve_entity(
@@ -2060,11 +2057,20 @@ def purge_process_group(process_group, stop=False, greedy=True, identifier_type=
             raise ValueError(
                 "Unable to stop Process Group {0} for purging".format(process_group.id)
             )
-    cons = list_all_connections(process_group.id)
-    result = []
-    for con in cons:
-        result.append({con.id: str(purge_connection(con.id))})
-    return result
+    if bulk:
+        api = nipyapi.nifi.ProcessGroupsApi()
+        with nipyapi.utils.rest_exceptions():
+            drop_id = api.create_empty_all_connections_request(process_group.id).drop_request.id
+        return [
+            nipyapi.utils.wait_for_request(
+                lambda: api.get_drop_all_flowfiles_request(process_group.id, drop_id),
+                lambda: api.remove_drop_request1(process_group.id, drop_id),
+                nipyapi_max_wait=nipyapi.config.long_max_wait,
+                request_attr="drop_request",
+                complete_attr="finished",
+            )
+        ]
+    return [purge_connection(con.id) for con in list_all_connections(process_group.id)]
 
 
 def get_bulletins():

@@ -537,14 +537,40 @@ def test_update_processor(fix_proc):
         canvas.update_processor(f_p1)
 
 
-def test_purge_connection():
-    # TODO: Waiting for create_connection to generate fixture
-    pass
+def test_purge_connection(fix_queued_connection):
+    """Empties the connection and removes its finished drop request."""
+    conn = fix_queued_connection.generate()
+    r = canvas.purge_connection(conn.id)
+    assert isinstance(r, nifi.DropRequestDTO)
+    assert r.dropped_count > 0
+    assert canvas.list_flowfiles(conn) == []
+    # NiFi may answer 500 rather than 404 for the removed request
+    with pytest.raises(nifi.rest.ApiException):
+        nifi.FlowFileQueuesApi().get_drop_request(conn.id, r.id)
 
 
-def test_purge_process_group():
-    # TODO: Waiting for create_connection to generate fixture
-    pass
+def test_purge_process_group(fix_pg, fix_queued_connection):
+    """Returns one finished drop request per connection in the group."""
+    f_pg = fix_pg.generate()
+    conn = fix_queued_connection.generate(parent_pg=f_pg)
+    r = canvas.purge_process_group(f_pg)
+    assert len(r) == 1
+    assert conn.id in r[0].uri
+    assert canvas.list_flowfiles(conn) == []
+
+
+def test_purge_process_group_bulk(fix_pg, fix_queued_connection):
+    """One request empties the group and its child groups."""
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent, suffix='_child')
+    conns = [fix_queued_connection.generate(parent_pg=pg) for pg in (parent, child)]
+    total = sum(len(canvas.list_flowfiles(c)) for c in conns)
+    r = canvas.purge_process_group(parent, bulk=True)
+    assert len(r) == 1
+    assert r[0].dropped_count == total
+    assert all(canvas.list_flowfiles(c) == [] for c in conns)
+    with pytest.raises(nifi.rest.ApiException):
+        nifi.ProcessGroupsApi().get_drop_all_flowfiles_request(parent.id, r[0].id)
 
 
 def test_get_bulletins():

@@ -545,6 +545,23 @@ def fixture_proc(request):
     return Dummy()
 
 
+@pytest.fixture(name='fix_queued_connection')
+def fixture_queued_connection(request, fix_proc):
+    """Connections holding a queued FlowFile, from a source run once."""
+    class Dummy:
+        def generate(self, parent_pg=None):
+            source = fix_proc.generate(parent_pg=parent_pg)
+            target = fix_proc.generate(parent_pg=parent_pg, suffix='_dest')
+            conn = nipyapi.canvas.create_connection(source, target, ['success'], test_basename)
+            nipyapi.canvas.schedule_processor(source, 'RUN_ONCE')
+            # RUN_ONCE returns before the FlowFile is queued
+            nipyapi.utils.wait_to_complete(lambda: bool(nipyapi.canvas.list_flowfiles(conn)))
+            return conn
+
+    request.addfinalizer(remove_test_connections)
+    return Dummy()
+
+
 @pytest.fixture(name='fix_port')
 def fixture_port(request):
     class Dummy:
