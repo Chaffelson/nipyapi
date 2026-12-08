@@ -298,6 +298,16 @@ def test_needs_property_write():
     assert utils.needs_property_write(component, {'New': 'value'})
 
 
+def test_needs_property_write_non_string_values():
+    """A number or bool is compared as the string NiFi stores, so an unchanged rerun is no write."""
+    component = nifi.ControllerServiceDTO(
+        properties={'Size': '5', 'Enabled': 'true', 'Unset': None}, descriptors={})
+    assert not utils.needs_property_write(component, {'Size': 5, 'Enabled': True, 'Unset': None})
+    assert utils.needs_property_write(component, {'Size': 6})
+    assert utils.needs_property_write(component, {'Enabled': False})
+    assert utils.needs_property_write(component, {'Size': None})
+
+
 def test_wait_for_validation_settles(monkeypatch):
     """Polls past VALIDATING and returns the entity once validation settles."""
     # Zero delay keeps the polling fast; the delay is not under test

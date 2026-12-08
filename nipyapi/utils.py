@@ -563,7 +563,9 @@ def needs_property_write(component, properties):
     For ensure functions, which should only write when something changed. A
     requested sensitive property always counts as a change, because NiFi reads
     sensitive values back masked and they cannot be compared. Only the requested
-    keys are compared; properties not requested are ignored.
+    keys are compared; properties not requested are ignored. NiFi holds values as
+    strings, so a requested number or bool is compared as NiFi would store it
+    (5 as "5", True as "true").
 
     Args:
         component: A component DTO with descriptors and properties, such as
@@ -576,9 +578,19 @@ def needs_property_write(component, properties):
     descriptors = component.descriptors or {}
     current = component.properties or {}
     return any(
-        getattr(descriptors.get(key), "sensitive", False) or current.get(key) != value
+        getattr(descriptors.get(key), "sensitive", False)
+        or current.get(key) != _as_property_string(value)
         for key, value in (properties or {}).items()
     )
+
+
+def _as_property_string(value):
+    """Return a requested property value as NiFi stores it; None stays None."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
 def wait_for_validation(get_entity, nipyapi_max_wait=None):
