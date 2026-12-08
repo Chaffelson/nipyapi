@@ -26,6 +26,7 @@ __all__ = [
     "get_parameter_provider_type",
     "create_parameter_provider",
     "ensure_parameter_provider",
+    "delete_parameter_provider",
     "update_parameter_provider",
     "fetch_parameter_provider",
     "apply_parameter_provider",
@@ -248,6 +249,82 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
             component=component,
         ),
     )
+
+
+def delete_parameter_provider(
+    provider, delete_contexts=False, greedy=False, identifier_type="auto"
+):
+    """Delete a parameter provider, optionally with the contexts it provides.
+
+    Unlike the module's lookups, greedy defaults to False: this is a destructive
+    call, so a name must match exactly. IDs and entities are unaffected.
+
+    NiFi refuses to delete a provider while contexts it provides exist. With
+    delete_contexts=True those contexts are deleted first, inheritors first, but
+    only when nothing outside them uses them; otherwise nothing is deleted. NiFi
+    would silently unbind a process group from a deleted context, so a bound
+    context is refused here too. Tear down in this order: delete the flow process
+    groups, delete or unbind the flows' own contexts, remove the provided contexts
+    from any remaining inheritance (such as a root context), then delete the
+    provider.
+
+    Args:
+        provider (ParameterProviderEntity or str): Provider entity, ID, or name.
+        delete_contexts (bool): Also delete the contexts the provider provides.
+        greedy (bool): Allow partial name matching.
+        identifier_type (str): "auto", "id", or "name".
+
+    Returns:
+        ParameterProviderEntity: The deleted provider.
+
+    Raises:
+        ValueError: Lookup fails, a provided context is still inherited or bound,
+            or NiFi rejects the provider delete (for example contexts still exist).
+        ApiException: NiFi rejects a context delete. Contexts deleted before it
+            stay deleted, and the provider is kept.
+    """
+    live = nipyapi.utils.resolve_entity(
+        provider,
+        get_parameter_provider,
+        nipyapi.nifi.ParameterProviderEntity,
+        strict=True,
+        greedy=greedy,
+        identifier_type=identifier_type,
+    )
+    live = get_parameter_provider(live.id, identifier_type="id")
+    if delete_contexts:
+        own_ids = {ref.id for ref in live.component.referencing_parameter_contexts or []}
+        all_contexts = list_all_parameter_contexts()
+        contexts = [ctx for ctx in all_contexts if ctx.id in own_ids]
+        in_use = []
+        for ctx in contexts:
+            # The provider's own contexts may inherit each other; they are deleted together.
+            users = [
+                other.component.name
+                for other in all_contexts
+                if other.id not in own_ids
+                and any(
+                    ref.id == ctx.id for ref in other.component.inherited_parameter_contexts or []
+                )
+            ] + [
+                (pg.component.name if pg.component else None) or pg.id
+                for pg in ctx.component.bound_process_groups or []
+            ]
+            if users:
+                in_use.append("{0} (used by {1})".format(ctx.component.name, ", ".join(users)))
+        if in_use:
+            raise ValueError(
+                "Provider {0} has contexts still in use: {1}".format(
+                    live.component.name, "; ".join(in_use)
+                )
+            )
+        for ctx in _order_for_deletion(contexts):
+            delete_parameter_context(ctx)
+        live = get_parameter_provider(live.id, identifier_type="id")
+    with nipyapi.utils.rest_exceptions():
+        return nipyapi.nifi.ParameterProvidersApi().remove_parameter_provider(
+            live.id, version=live.revision.version
+        )
 
 
 def fetch_parameter_provider(provider, greedy=True, identifier_type="auto", refresh=True):

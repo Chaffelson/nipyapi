@@ -165,6 +165,45 @@ def test_ensure_parameter_provider_duplicate_name(fix_param_provider):
             first.component.name, conftest.test_param_provider_type)
 
 
+def test_delete_parameter_provider_with_contexts(fix_param_provider):
+    """delete_contexts=True removes the provider's contexts, then the provider."""
+    provider, context = fix_param_provider.generate_applied('_delete')
+    deleted = parameters.delete_parameter_provider(provider.component.name, delete_contexts=True)
+    assert deleted.id == provider.id
+    assert parameters.get_parameter_provider(provider.id, 'id') is None
+    assert parameters.get_parameter_context(context.id, 'id') is None
+
+
+def test_delete_parameter_provider_refuses_inherited_context(fix_param_provider):
+    """A provided context inherited by another context blocks the delete; nothing is deleted."""
+    provider, context = fix_param_provider.generate_applied('_inherited')
+    inheritor = parameters.create_parameter_context(
+        conftest.test_parameter_context_name + '_inheritor', inherited_contexts=[context])
+    with pytest.raises(ValueError, match=inheritor.component.name):
+        parameters.delete_parameter_provider(provider, delete_contexts=True)
+    assert parameters.get_parameter_context(context.id, 'id') is not None
+    assert parameters.get_parameter_provider(provider.id, 'id') is not None
+
+
+def test_delete_parameter_provider_refuses_bound_context(fix_param_provider, fix_pg):
+    """A provided context bound to a process group blocks the delete; nothing is deleted."""
+    provider, context = fix_param_provider.generate_applied('_bound')
+    pg = fix_pg.generate()
+    parameters.assign_context_to_process_group(pg, context.id)
+    with pytest.raises(ValueError, match=pg.component.name):
+        parameters.delete_parameter_provider(provider, delete_contexts=True)
+    assert parameters.get_parameter_context(context.id, 'id') is not None
+    assert parameters.get_parameter_provider(provider.id, 'id') is not None
+
+
+def test_delete_parameter_provider_exact_name(fix_param_provider):
+    """A partial name does not match, so nothing is deleted."""
+    provider = fix_param_provider.generate('_prov_old')
+    with pytest.raises(ValueError):
+        parameters.delete_parameter_provider(conftest.test_param_provider_name + '_prov')
+    assert parameters.get_parameter_provider(provider.id, 'id') is not None
+
+
 def test_fetch_parameter_provider(fix_param_provider):
     """Fetch stages only the configured group and refreshes the provider revision."""
     provider = fix_param_provider.generate()

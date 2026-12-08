@@ -402,6 +402,8 @@ def remove_test_parameter_providers():
 @pytest.fixture(name='fix_param_provider')
 def fixture_parameter_provider(request):
     """Create providers restricted to the harmless HOME environment variable."""
+    FixtureAppliedProvider = namedtuple('FixtureAppliedProvider', ('provider', 'context'))
+
     class Dummy:
         def generate(self, suffix='', properties=None):
             configuration = {
@@ -416,6 +418,14 @@ def fixture_parameter_provider(request):
                 test_param_provider_type,
                 configuration,
             )
+
+        def generate_applied(self, suffix=''):
+            """Create a provider, fetch and apply it, and return it with its context."""
+            provider = self.generate(suffix)
+            nipyapi.parameters.fetch_and_apply_parameter_provider(provider)
+            context = nipyapi.parameters.get_parameter_context(
+                provider.component.properties['parameter-group-name'], greedy=False)
+            return FixtureAppliedProvider(provider=provider, context=context)
 
     def cleanup():
         remove_test_parameter_contexts()
