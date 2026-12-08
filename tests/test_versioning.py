@@ -362,6 +362,34 @@ def test_list_git_registry_buckets():
         versioning.delete_registry_client(client)
 
 
+def test_ensure_registry_client_exact_name_git(fix_reg_client):
+    """A Git client whose name only starts with the requested name is not updated."""
+    longer = fix_reg_client.generate('_prod_old')
+    r = versioning.ensure_registry_client(
+        name=conftest.test_registry_client_name + '_prod',
+        reg_type=conftest.test_github_registry_client_type,
+        properties=dict(conftest.test_github_registry_client_properties),
+    )
+    assert r.id != longer.id
+
+
+def test_ensure_registry_client_exact_name_registry(fix_reg_client):
+    """A NiFi Registry client whose name only starts with the requested name is not recreated."""
+    longer = fix_reg_client.generate('_reg_old', reg_type=None, uri=conftest.test_registry_client_uri)
+    versioning.ensure_registry_client(
+        name=conftest.test_registry_client_name + '_reg', uri=conftest.test_another_registry_client_uri)
+    assert versioning.get_registry_client(longer.id, identifier_type='id').id == longer.id
+
+
+def test_ensure_registry_client_type_mismatch(fix_reg_client):
+    """An existing client of another type raises and is not deleted."""
+    existing = fix_reg_client.generate('_typed')
+    with pytest.raises(ValueError, match='has type'):
+        versioning.ensure_registry_client(
+            name=existing.component.name, uri=conftest.test_registry_client_uri)
+    assert versioning.get_registry_client(existing.id, identifier_type='id').id == existing.id
+
+
 def test_list_git_registry_flows():
     """Test list_git_registry_flows returns expected structure."""
     client_name = conftest.test_registry_client_name + '_git_flows'

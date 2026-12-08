@@ -375,7 +375,12 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     Returns:
         (FlowRegistryClientEntity): The registry client object (existing, updated, or new)
 
+    Raises:
+        ValueError: A client with this exact name exists with another type, or
+            several clients have this exact name. Nothing is deleted.
+
     Note:
+        Names are matched exactly.
         For NiFi Registry clients, URI mismatch triggers recreation.
         For Git-based clients, properties trigger an update (not recreation).
     """
@@ -383,45 +388,50 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     client_type = reg_type or "org.apache.nifi.registry.flow.NifiRegistryFlowRegistryClient"
     is_nifi_registry = "NifiRegistryFlowRegistryClient" in client_type
 
-    # Try to get existing client first
-    try:
-        existing = get_registry_client(name)
-        if existing:
-            # Handle both single object and list of objects
-            if isinstance(existing, list):
-                # Multiple matches - use the first one
-                log.warning(
-                    "Multiple registry clients found with name '%s', using first match", name
-                )
-                existing = existing[0]
+    def find_existing():
+        # NiFi checks name uniqueness only on REST create and update; loading a flow
+        # (VersionedFlowSynchronizer.inheritRegistryClients) does not, so duplicates
+        # can exist. Picking one of them could update or delete the wrong client.
+        found = get_registry_client(name, greedy=False)
+        if isinstance(found, list):
+            raise ValueError(
+                "Found {0} registry clients named {1}; expected one".format(len(found), name)
+            )
+        return found
 
-            # For NiFi Registry, check if URI matches
-            if is_nifi_registry and uri:
-                existing_uri = existing.component.properties.get("url", "")
-                if existing_uri == uri:
-                    log.debug("Found existing registry client with matching URI: %s", name)
-                    return existing
-
-                # URI mismatch - delete existing and create new one
-                log.debug(
-                    "Registry client %s URI mismatch (existing: %s, desired: %s) - recreating",
-                    name,
-                    existing_uri,
-                    uri,
+    existing = find_existing()
+    if existing:
+        if existing.component.type != client_type:
+            raise ValueError(
+                "Registry client {0} has type {1}, not {2}".format(
+                    name, existing.component.type, client_type
                 )
-                delete_registry_client(existing)
-            else:
-                # For Git-based registries: update if properties provided, else return existing
-                if properties:
-                    log.debug("Updating existing registry client with new properties: %s", name)
-                    return update_registry_client(
-                        existing, properties=properties, description=description
-                    )
-                log.debug("Found existing registry client: %s", name)
+            )
+
+        # For NiFi Registry, check if URI matches
+        if is_nifi_registry and uri:
+            existing_uri = existing.component.properties.get("url", "")
+            if existing_uri == uri:
+                log.debug("Found existing registry client with matching URI: %s", name)
                 return existing
-    except ValueError:
-        # Client doesn't exist, we'll create it below
-        pass
+
+            # URI mismatch - delete existing and create new one
+            log.debug(
+                "Registry client %s URI mismatch (existing: %s, desired: %s) - recreating",
+                name,
+                existing_uri,
+                uri,
+            )
+            delete_registry_client(existing)
+        else:
+            # For Git-based registries: update if properties provided, else return existing
+            if properties:
+                log.debug("Updating existing registry client with new properties: %s", name)
+                return update_registry_client(
+                    existing, properties=properties, description=description
+                )
+            log.debug("Found existing registry client: %s", name)
+            return existing
 
     # Try to create new client
     try:
@@ -434,22 +444,10 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
         # Handle race condition where client was created between check and creation
         error_msg = str(e).lower()
         if "already exists" in error_msg or "duplicate" in error_msg:
-            try:
-                existing = get_registry_client(name)
-                if existing:
-                    # Handle both single object and list of objects
-                    if isinstance(existing, list):
-                        log.warning(
-                            "Multiple registry clients found with name '%s' "
-                            "after race condition, using first match",
-                            name,
-                        )
-                        existing = existing[0]
-                    log.debug("Found existing registry client after race condition: %s", name)
-                    return existing
-            except ValueError:
-                # If we still can't find it, something else is wrong
-                pass
+            existing = find_existing()
+            if existing and existing.component.type == client_type:
+                log.debug("Found existing registry client after race condition: %s", name)
+                return existing
         # Re-raise the original exception if we can't handle it
         raise e
 

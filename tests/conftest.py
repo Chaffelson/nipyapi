@@ -61,6 +61,8 @@ test_parameter_context_name = test_basename + "_parameter_context"
 test_ssl_controller_name = test_basename + "_ssl_controller"
 test_git_registry_client_name = test_basename + "_git_reg_client"
 test_github_registry_client_type = "org.apache.nifi.github.GitHubFlowRegistryClient"
+test_registry_client_uri = 'http://localhost:18080'
+test_another_registry_client_uri = 'http://localhost:18081'
 test_github_registry_client_properties = {
     'GitHub API URL': 'https://api.github.com/',
     'Repository Owner': 'test-owner',
