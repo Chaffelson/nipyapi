@@ -25,6 +25,7 @@ __all__ = [
     "list_all_parameter_provider_types",
     "get_parameter_provider_type",
     "create_parameter_provider",
+    "ensure_parameter_provider",
     "update_parameter_provider",
     "fetch_parameter_provider",
     "apply_parameter_provider",
@@ -147,6 +148,55 @@ def create_parameter_provider(name, provider_type, properties=None, bundle=None)
                 ),
             )
         )
+
+
+def ensure_parameter_provider(name, provider_type, properties=None, bundle=None):
+    """Get or create a parameter provider by exact name, updating changed properties.
+
+    The name must match exactly; several providers with that name raise. A
+    missing provider is created, then given its properties through
+    update_parameter_provider, so property names are checked on every run; if
+    they are rejected the new provider is left without them. An existing one is
+    written only when a requested non-sensitive value differs from the live value,
+    or a sensitive property is requested, because NiFi reads sensitive values back
+    masked and they cannot be compared. A write sends all requested properties;
+    properties not passed are never sent, so they keep their live values. An
+    existing provider of another type raises and is left unchanged; the bundle of
+    an existing provider is not checked.
+
+    Args:
+        name (str): Exact provider name.
+        provider_type (str): Full provider class name, used when creating.
+        properties (dict): Optional property names and values.
+        bundle (BundleDTO or dict): Optional bundle, used when creating.
+
+    Returns:
+        ParameterProviderEntity: The created, updated or unchanged provider.
+
+    Raises:
+        ValueError: Several providers have the name, an existing provider has another
+            type, a property name is unknown, or NiFi rejects the create.
+        ApiException: NiFi rejects the property update.
+    """
+    live = get_parameter_provider(name, greedy=False)
+    if live is None:
+        # Create bare, then set properties through the validating update, as
+        # ensure_management_controller does, so a misspelt key raises on first run.
+        live = create_parameter_provider(name, provider_type, bundle=bundle)
+        return update_parameter_provider(live, properties) if properties else live
+    if isinstance(live, list):
+        raise ValueError(
+            "Found {0} parameter providers named {1}; expected one".format(len(live), name)
+        )
+    if live.component.type != provider_type:
+        raise ValueError(
+            "Parameter provider {0} has type {1}, not {2}".format(
+                name, live.component.type, provider_type
+            )
+        )
+    if nipyapi.utils.needs_property_write(live.component, properties):
+        return update_parameter_provider(live, properties)
+    return live
 
 
 def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-positional-arguments

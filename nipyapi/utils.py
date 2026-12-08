@@ -37,6 +37,7 @@ __all__ = [
     "wait_to_complete",
     "wait_for_request",
     "wait_for_validation",
+    "needs_property_write",
     "is_endpoint_up",
     "set_endpoint",
     "infer_object_label_from_class",
@@ -554,6 +555,30 @@ def wait_for_request(  # pylint: disable=too-many-arguments,too-many-positional-
     if result.failure_reason:
         raise ValueError(result.failure_reason)
     return result
+
+
+def needs_property_write(component, properties):
+    """Return True if writing the requested properties would change a component.
+
+    For ensure functions, which should only write when something changed. A
+    requested sensitive property always counts as a change, because NiFi reads
+    sensitive values back masked and they cannot be compared. Only the requested
+    keys are compared; properties not requested are ignored.
+
+    Args:
+        component: A component DTO with descriptors and properties, such as
+            ControllerServiceDTO or ParameterProviderDTO.
+        properties (dict): The requested property names and values.
+
+    Returns:
+        bool: True if any requested property is sensitive or differs.
+    """
+    descriptors = component.descriptors or {}
+    current = component.properties or {}
+    return any(
+        getattr(descriptors.get(key), "sensitive", False) or current.get(key) != value
+        for key, value in (properties or {}).items()
+    )
 
 
 def wait_for_validation(get_entity, nipyapi_max_wait=None):

@@ -286,6 +286,18 @@ def test_wait_for_request_timing(monkeypatch):
     ]
 
 
+def test_needs_property_write():
+    """Only a differing or sensitive requested property needs a write."""
+    component = nifi.ControllerServiceDTO(
+        properties={'Greeting': 'hi', 'Password': '********', 'Other': 'x'},
+        descriptors={'Password': nifi.PropertyDescriptorDTO(name='Password', sensitive=True)})
+    assert not utils.needs_property_write(component, None)
+    assert not utils.needs_property_write(component, {'Greeting': 'hi'})
+    assert utils.needs_property_write(component, {'Greeting': 'hello'})
+    assert utils.needs_property_write(component, {'Password': '********'})
+    assert utils.needs_property_write(component, {'New': 'value'})
+
+
 def test_wait_for_validation_settles(monkeypatch):
     """Polls past VALIDATING and returns the entity once validation settles."""
     # Zero delay keeps the polling fast; the delay is not under test

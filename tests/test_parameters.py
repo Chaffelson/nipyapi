@@ -100,6 +100,71 @@ def test_create_parameter_provider_rejected(fix_param_provider):
             bundle=dict(bundle.to_dict(), version='9.9.9'))
 
 
+def test_ensure_parameter_provider_creates(fix_param_provider):
+    """A missing provider is created with the requested properties."""
+    name = conftest.test_param_provider_name + '_ensure'
+    r = parameters.ensure_parameter_provider(
+        name, conftest.test_param_provider_type, {'parameter-group-name': 'a'})
+    assert r.component.name == name
+    assert r.component.properties['parameter-group-name'] == 'a'
+
+
+def test_ensure_parameter_provider_exact_name(fix_param_provider):
+    """A provider whose name only starts with the requested name is not matched."""
+    longer = fix_param_provider.generate('_ensure_old')
+    r = parameters.ensure_parameter_provider(
+        conftest.test_param_provider_name + '_ensure', conftest.test_param_provider_type)
+    assert r.id != longer.id
+
+
+def test_ensure_parameter_provider_rejects_unknown_property(fix_param_provider):
+    """An unknown property name raises on the first run, not only on a later write."""
+    with pytest.raises(ValueError):
+        parameters.ensure_parameter_provider(
+            conftest.test_param_provider_name + '_ensure',
+            conftest.test_param_provider_type,
+            {'no-such-property': 'x'},
+        )
+
+
+def test_ensure_parameter_provider_writes_only_on_change(fix_param_provider):
+    """An unchanged rerun makes no write."""
+    existing = fix_param_provider.generate('_ensure')
+    rerun = parameters.ensure_parameter_provider(
+        existing.component.name, conftest.test_param_provider_type,
+        {'include-environment-variables': 'HOME'})
+    assert rerun.revision.version == existing.revision.version
+
+
+def test_ensure_parameter_provider_writes_change(fix_param_provider):
+    """A differing value is written to the existing provider."""
+    existing = fix_param_provider.generate('_ensure')
+    changed = parameters.ensure_parameter_provider(
+        existing.component.name, conftest.test_param_provider_type,
+        {'include-environment-variables': 'PATH'})
+    assert changed.id == existing.id
+    assert changed.component.properties['include-environment-variables'] == 'PATH'
+
+
+def test_ensure_parameter_provider_type_mismatch(fix_param_provider):
+    """An existing provider of another type raises and is not changed."""
+    existing = fix_param_provider.generate('_ensure')
+    with pytest.raises(ValueError, match='has type'):
+        parameters.ensure_parameter_provider(
+            existing.component.name, 'org.apache.nifi.parameter.OnePasswordParameterProvider')
+    live = parameters.get_parameter_provider(existing.id, 'id')
+    assert live.revision.version == existing.revision.version
+
+
+def test_ensure_parameter_provider_duplicate_name(fix_param_provider):
+    """Several providers with the exact name raise rather than picking one."""
+    first = fix_param_provider.generate('_ensure')
+    fix_param_provider.generate('_ensure')
+    with pytest.raises(ValueError, match='Found 2 parameter providers named'):
+        parameters.ensure_parameter_provider(
+            first.component.name, conftest.test_param_provider_type)
+
+
 def test_fetch_parameter_provider(fix_param_provider):
     """Fetch stages only the configured group and refreshes the provider revision."""
     provider = fix_param_provider.generate()
