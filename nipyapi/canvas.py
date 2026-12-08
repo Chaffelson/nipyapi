@@ -3305,11 +3305,14 @@ def verify_controller(
     """
     Verify a controller service's configuration properties are valid.
 
-    Validates that all required properties are set and property values meet
-    their defined constraints. Does NOT test actual connectivity or credentials.
-    Handles the async verification workflow: submit request, poll until
-    complete, then delete the completed request. Timeout or polling interruption
-    does not cancel the server-side operation.
+    Runs property validation, then the controller service type's own
+    verification steps. Those vary by type: some contact external systems
+    (for example a database connection pool connects), others add nothing
+    (for example JsonTreeReader). Read each step's outcome: the request-level
+    failure_reason stays None when steps fail. Handles the async verification
+    workflow: submit request, poll until complete, then delete the completed
+    request. Timeout or polling interruption does not cancel the server-side
+    operation.
 
     The controller service must be DISABLED before verification.
 
@@ -3379,9 +3382,10 @@ def verify_processor(
     """
     Verify a processor's configuration properties are valid.
 
-    Validates that all required properties are set and property values meet
-    their defined constraints. Does NOT test actual connectivity or external
-    service availability. Handles the async verification workflow: submit
+    Runs property validation, then the processor type's own verification
+    steps. Those vary by type: some contact external systems, others add
+    nothing. Read each step's outcome: the request-level failure_reason stays
+    None when steps fail. Handles the async verification workflow: submit
     request, poll until complete, then delete the completed request. Timeout or
     polling interruption does not cancel the server-side operation.
 

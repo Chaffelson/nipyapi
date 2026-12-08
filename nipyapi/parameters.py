@@ -166,7 +166,8 @@ def ensure_parameter_provider(name, provider_type, properties=None, bundle=None)
     masked and they cannot be compared. A write sends all requested properties;
     properties not passed are never sent, so they keep their live values. An
     existing provider of another type raises and is left unchanged; the bundle of
-    an existing provider is not checked.
+    an existing provider is not checked. Dynamic properties cannot be managed:
+    a key absent from the provider's descriptors raises.
 
     Args:
         name (str): Exact provider name.
@@ -210,7 +211,9 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
 
     Args:
         provider (ParameterProviderEntity or str): Provider entity, ID, or name.
-        properties (dict): Property names and values; None clears a property.
+        properties (dict): Property names and values. A property sent as None
+            is removed only if it is not required; NiFi ignores None for a
+            required property.
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name".
         allow_dynamic (bool): Allow keys absent from static property descriptors.
@@ -222,6 +225,7 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
     Raises:
         ValueError: If lookup is ambiguous or a property name is unknown.
         TypeError: If properties is not a dictionary.
+        ApiException: If NiFi rejects the update.
     """
     if not isinstance(properties, dict):
         raise TypeError("properties must be a dictionary")
