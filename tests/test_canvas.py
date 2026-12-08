@@ -916,6 +916,123 @@ def test_create_controller(fix_cont):
         canvas.delete_controller(r1, force=True)
 
 
+def test_ensure_controller_creates(fix_pg, fix_multi_version_service):
+    """Creates the service in the group, from the requested bundle, and enables it."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    r = canvas.ensure_controller(
+        parent, conftest.test_controller_name, mv.type_name,
+        properties={mv.property_name: "hi"}, bundle=mv.v1_bundle)
+    assert r.component.parent_group_id == parent.id
+    assert r.component.bundle.version == mv.v1_bundle.version
+    assert r.component.properties[mv.property_name] == "hi"
+    assert r.component.state == "ENABLED"
+
+
+def test_ensure_controller_bundle_dict(fix_pg, fix_multi_version_service):
+    """The bundle may be given in the dict form of a BundleDTO."""
+    mv = fix_multi_version_service
+    r = canvas.ensure_controller(
+        fix_pg.generate(), conftest.test_controller_name, mv.type_name,
+        enable=False, bundle=mv.v2_bundle.to_dict())
+    assert r.component.bundle.version == mv.v2_bundle.version
+
+
+def test_ensure_controller_writes_only_on_change(fix_pg, fix_multi_version_service):
+    """An unchanged rerun makes no write and leaves the service enabled."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    first = canvas.ensure_controller(
+        parent, name, mv.type_name, properties={mv.property_name: "hi"}, bundle=mv.v1_bundle)
+    rerun = canvas.ensure_controller(parent, name, mv.type_name, properties={mv.property_name: "hi"})
+    assert rerun.revision.version == first.revision.version
+    assert rerun.component.state == "ENABLED"
+
+
+def test_ensure_controller_writes_change(fix_pg, fix_multi_version_service):
+    """A differing value is written to the existing service."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    first = canvas.ensure_controller(
+        parent, name, mv.type_name, properties={mv.property_name: "hi"}, bundle=mv.v1_bundle)
+    changed = canvas.ensure_controller(parent, name, mv.type_name, properties={mv.property_name: "bye"})
+    assert changed.id == first.id
+    assert changed.component.properties[mv.property_name] == "bye"
+
+
+def test_ensure_controller_exact_name(fix_pg, fix_multi_version_service):
+    """A service whose name only starts with the requested name is not matched."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    longer = canvas.ensure_controller(
+        parent, conftest.test_controller_name + "_old", mv.type_name,
+        enable=False, bundle=mv.v1_bundle)
+    r = canvas.ensure_controller(
+        parent, conftest.test_controller_name, mv.type_name, enable=False, bundle=mv.v1_bundle)
+    assert r.id != longer.id
+
+
+def test_ensure_controller_group_scope(fix_pg, fix_multi_version_service):
+    """Only services in the given group match, not ones in a child group."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent)
+    name = conftest.test_controller_name
+    in_child = canvas.ensure_controller(child, name, mv.type_name, bundle=mv.v1_bundle)
+    in_parent = canvas.ensure_controller(parent, name, mv.type_name, bundle=mv.v1_bundle)
+    assert in_parent.id != in_child.id
+    assert in_parent.component.parent_group_id == parent.id
+
+
+def test_ensure_controller_duplicate_name(fix_pg, fix_multi_version_service):
+    """Several services in the group with the exact name raise rather than picking one."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    canvas.create_controller(parent, mv.v1_type, name=name)
+    canvas.create_controller(parent, mv.v1_type, name=name)
+    with pytest.raises(ValueError, match="Several controller services"):
+        canvas.ensure_controller(parent, name, mv.type_name)
+
+
+def test_ensure_controller_needs_bundle(fix_pg, fix_multi_version_service):
+    """With several versions installed and no bundle, it raises and creates nothing."""
+    parent = fix_pg.generate()
+    with pytest.raises(ValueError, match="several installed versions"):
+        canvas.ensure_controller(
+            parent, conftest.test_controller_name, fix_multi_version_service.type_name)
+    assert canvas.list_all_controllers(parent.id, descendants=False) == []
+
+
+def test_ensure_controller_bundle_not_installed(fix_pg, fix_multi_version_service):
+    """A bundle version that is not installed raises."""
+    mv = fix_multi_version_service
+    with pytest.raises(ValueError, match="is not installed"):
+        canvas.ensure_controller(
+            fix_pg.generate(), conftest.test_controller_name, mv.type_name,
+            bundle=dict(mv.v1_bundle.to_dict(), version="9.9.9"))
+
+
+def test_ensure_controller_type_not_installed(fix_pg):
+    """A type that is not installed raises."""
+    with pytest.raises(ValueError, match="not available"):
+        canvas.ensure_controller(
+            fix_pg.generate(), conftest.test_controller_name,
+            "org.apache.nifi.NoSuchControllerService")
+
+
+def test_ensure_controller_type_mismatch(fix_pg, fix_multi_version_service):
+    """An existing service of another type raises."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    canvas.ensure_controller(parent, name, mv.type_name, enable=False, bundle=mv.v1_bundle)
+    with pytest.raises(ValueError, match="has type"):
+        canvas.ensure_controller(parent, name, "org.apache.nifi.csv.CSVReader")
+
+
 # Management (controller-level) controller service type available on stock NiFi
 _MGMT_CS_TYPE = (
     "org.apache.nifi.web.client.provider.service.StandardWebClientServiceProvider"
@@ -1002,6 +1119,35 @@ def test_ensure_management_controller(fix_pg):
             )
     finally:
         canvas.delete_controller(r1.id, force=True)
+
+
+def test_ensure_management_controller_bundle(fix_multi_version_service):
+    """A controller-level service is created from the requested bundle."""
+    # The fixture removes the management services of this type on teardown
+    mv = fix_multi_version_service
+    r = canvas.ensure_management_controller(
+        conftest.test_mgmt_controller_name + "_bundle", mv.type_name, enable=False, bundle=mv.v2_bundle)
+    assert r.component.bundle.version == mv.v2_bundle.version
+
+
+def test_ensure_management_controller_writes_only_on_change(fix_multi_version_service):
+    """An unchanged rerun makes no write, so the service is not restarted."""
+    mv = fix_multi_version_service
+    name = conftest.test_mgmt_controller_name
+    first = canvas.ensure_management_controller(
+        name, mv.type_name, properties={mv.property_name: "hi"}, bundle=mv.v2_bundle)
+    rerun = canvas.ensure_management_controller(name, mv.type_name, properties={mv.property_name: "hi"})
+    assert rerun.revision.version == first.revision.version
+    assert rerun.component.state == "ENABLED"
+
+
+def test_ensure_management_controller_type_mismatch(fix_multi_version_service):
+    """An existing controller-level service of another type raises."""
+    mv = fix_multi_version_service
+    name = conftest.test_mgmt_controller_name + "_type"
+    canvas.ensure_management_controller(name, mv.type_name, enable=False, bundle=mv.v1_bundle)
+    with pytest.raises(ValueError, match="has type"):
+        canvas.ensure_management_controller(name, _MGMT_CS_TYPE)
 
 
 def test_management_controller_crud():

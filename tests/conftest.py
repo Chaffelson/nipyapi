@@ -62,6 +62,12 @@ test_ssl_controller_name = test_basename + "_ssl_controller"
 test_git_registry_client_name = test_basename + "_git_reg_client"
 test_param_provider_name = test_basename + "_param_provider"
 test_param_provider_type = "org.apache.nifi.parameter.EnvironmentVariableParameterProvider"
+test_controller_name = test_basename + "_cs"
+test_mgmt_controller_name = test_basename + "_mgmt"
+test_nars_dir = os.path.join(os.path.dirname(__file__), 'resources', 'test_nars')
+test_multi_version_service_type = 'nipyapi.test.MultiVersionTestService'
+test_multi_version_service_versions = ('1.0.0', '1.0.1')
+test_multi_version_service_property = 'Greeting'
 
 test_user_name = test_basename + '_user'
 test_user_group_name = test_basename + '_user_group'
@@ -1385,6 +1391,57 @@ def fixture_multi_version_nars(request):
         proc_type_name=details_v1.processor_types[0].type,
         v1_bundle=details_v1.processor_types[0].bundle.version,
         v2_bundle=details_v2.processor_types[0].bundle.version,
+    )
+
+
+@pytest.fixture(name='fix_multi_version_service', scope='module')
+def fixture_multi_version_service(request):
+    """Module-scoped fixture installing one controller service type at two versions.
+
+    The Java counterpart of fix_multi_version_nars: Python NARs can only provide
+    processors, so this uploads the committed NARs in tests/resources/test_nars.
+    Teardown removes every service of the type, in process groups or at
+    controller level, then both NARs.
+    """
+    FixtureMultiVersionService = namedtuple(
+        'FixtureMultiVersionService', ('type_name', 'v1_bundle', 'v2_bundle', 'v1_type', 'property_name')
+    )
+    nars = [
+        nipyapi.extensions.upload_nar(
+            os.path.join(test_nars_dir, f'nipyapi-test-service-nar-{version}.nar'))
+        for version in test_multi_version_service_versions
+    ]
+
+    def cleanup():
+        if SKIP_TEARDOWN:
+            return
+        services = (nipyapi.canvas.list_all_controllers()
+                    + nipyapi.canvas.list_all_management_controllers())
+        for cont in services:
+            if cont.component.type == test_multi_version_service_type:
+                try:
+                    nipyapi.canvas.delete_controller(cont, force=True)
+                except Exception:
+                    pass
+        for nar in nars:
+            try:
+                if nipyapi.extensions.get_nar(nar.identifier):
+                    nipyapi.extensions.delete_nar(nar.identifier, force=True)
+            except Exception:
+                pass
+
+    request.addfinalizer(cleanup)
+    types = {
+        t.bundle.version: t
+        for t in nipyapi.canvas.get_controller_type(test_multi_version_service_type, greedy=False)
+    }
+    v1, v2 = test_multi_version_service_versions
+    return FixtureMultiVersionService(
+        type_name=test_multi_version_service_type,
+        v1_bundle=types[v1].bundle,
+        v2_bundle=types[v2].bundle,
+        v1_type=types[v1],
+        property_name=test_multi_version_service_property,
     )
 
 

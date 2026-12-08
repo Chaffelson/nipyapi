@@ -55,6 +55,7 @@ __all__ = [
     "delete_connection",
     "get_component_connections",
     "create_controller",
+    "ensure_controller",
     "list_all_management_controllers",
     "get_management_controller",
     "create_management_controller",
@@ -2147,6 +2148,111 @@ def create_controller(parent_pg, controller, name=None):
         )
 
 
+def _controller_type_for_create(controller_type, bundle=None):
+    """Return the installed DocumentedTypeDTO to create a controller service from.
+
+    The exact type lookup returns a list when several versions are installed; NiFi
+    would refuse a create without a bundle, so one must be chosen. bundle is a
+    BundleDTO or its dict form, as found on the type entries.
+    """
+    types = get_controller_type(controller_type, identifier_type="name", greedy=False)
+    if not types:
+        raise ValueError(
+            f"Controller service type '{controller_type}' is not available on this NiFi instance"
+        )
+    types = types if isinstance(types, list) else [types]
+
+    def coordinate(b):
+        b = b if isinstance(b, dict) else b.to_dict()
+        return (b.get("group"), b.get("artifact"), b.get("version"))
+
+    installed = ", ".join(":".join(map(str, coordinate(t.bundle))) for t in types)
+    if bundle is None:
+        if len(types) == 1:
+            return types[0]
+        raise ValueError(
+            f"Controller service type '{controller_type}' has several installed versions "
+            f"({installed}); pass bundle to choose one"
+        )
+    for doc_type in types:
+        if coordinate(doc_type.bundle) == coordinate(bundle):
+            return doc_type
+    raise ValueError(
+        f"Bundle {':'.join(map(str, coordinate(bundle)))} is not installed for "
+        f"'{controller_type}'; installed: {installed}"
+    )
+
+
+def _converge_controller(controller, controller_type, properties, enable):
+    """Write changed properties and enable an ensured controller service only when needed."""
+    if controller.component.type != controller_type:
+        raise ValueError(
+            f"Controller service {controller.component.name} has type "
+            f"{controller.component.type}, not {controller_type}"
+        )
+    if nipyapi.utils.needs_property_write(controller.component, properties):
+        # prepare_controller_config validates the keys against the descriptors, so a
+        # typo raises instead of creating a dynamic property; auto_disable lets an
+        # enabled service be reconfigured.
+        config = prepare_controller_config(controller, properties)
+        controller = update_controller(controller, update=config, auto_disable=True)
+    if enable and controller.component.state != "ENABLED":
+        controller = schedule_controller(controller, scheduled=True, refresh=True)
+    return controller
+
+
+def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    parent_pg, name, controller_type, properties=None, enable=True, bundle=None
+):
+    """Get or create a controller service in a process group by exact name.
+
+    The name must match exactly, case-sensitively, among the services that live in
+    parent_pg itself (not inherited or descendant services); several matches raise.
+    A missing service is created from the installed type, selected by bundle when
+    several versions are installed. An existing service is written only when a
+    requested non-sensitive value differs from the live value, or a sensitive
+    property is requested, because NiFi reads sensitive values back masked. A write
+    sends all requested properties, disabling and re-enabling the service if needed.
+    The service is enabled only when enable is True and it is not already enabled.
+    The bundle of an existing service is not checked.
+
+    Args:
+        parent_pg (ProcessGroupEntity): Process group holding the service.
+        name (str): Exact controller service name.
+        controller_type (str): Full controller service class name, e.g.
+            ``org.apache.nifi.json.JsonTreeReader``.
+        properties (dict): Optional property names and values.
+        enable (bool): Enable the service if it is not enabled. Defaults to True.
+        bundle (BundleDTO or dict): Optional bundle, used when creating; a dict
+            needs group, artifact and version.
+
+    Returns:
+        ControllerServiceEntity: The created, updated or unchanged service.
+
+    Raises:
+        ValueError: Several services have the name, an existing service has another
+            type, the type is not installed, several versions are installed and no
+            bundle is given, or the bundle is not installed.
+    """
+    assert isinstance(parent_pg, nipyapi.nifi.ProcessGroupEntity)
+    assert isinstance(name, str)
+    assert isinstance(controller_type, str)
+    assert properties is None or isinstance(properties, dict)
+    controller = nipyapi.utils.filter_obj(
+        list_all_controllers(parent_pg.id, descendants=False, include_ancestors=False),
+        name,
+        "name",
+        greedy=False,
+    )
+    if isinstance(controller, list):
+        raise ValueError(f"Several controller services in this group are named '{name}'")
+    if not controller:
+        controller = create_controller(
+            parent_pg, _controller_type_for_create(controller_type, bundle), name=name
+        )
+    return _converge_controller(controller, controller_type, properties, enable)
+
+
 def list_all_management_controllers():
     """List controller-level services, excluding process-group services.
 
@@ -2235,30 +2341,38 @@ def create_management_controller(controller, name=None):
         )
 
 
-def ensure_management_controller(name, controller_type, properties=None, enable=True):
+def ensure_management_controller(name, controller_type, properties=None, enable=True, bundle=None):
     """
     Ensure a controller-level (management) Controller Service exists, is
     configured, and (optionally) enabled. Idempotent by name.
 
-    Composes the existing controller-service functions: finds an existing
-    controller-level service by exact name (process-group services are ignored),
-    creates it via :func:`create_management_controller` if
-    absent, applies ``properties`` via :func:`update_controller`, and enables it
-    via :func:`schedule_controller`.
+    Finds an existing controller-level service by exact, case-sensitive name
+    (process-group services are ignored), or creates it via
+    :func:`create_management_controller`, selecting the installed type by
+    ``bundle`` when several versions are installed. Properties are written only
+    when a requested non-sensitive value differs from the live value, or a
+    sensitive property is requested, because NiFi reads sensitive values back
+    masked; a write sends all requested properties, disabling and re-enabling the
+    service if needed. The service is enabled only when it is not already enabled.
+    The bundle of an existing service is not checked.
 
     Args:
-        name (str): Controller Service name (used for idempotent lookup).
+        name (str): Exact Controller Service name (used for idempotent lookup).
         controller_type (str): Fully-qualified controller service class name,
             e.g. ``org.apache.nifi.oauth2.StandardOauth2AccessTokenProvider``.
         properties (dict, optional): Properties to set on the service.
         enable (bool): Whether to enable the service (default True).
+        bundle (BundleDTO or dict, optional): Bundle to use when creating; a
+            dict needs group, artifact and version.
 
     Returns:
         :class:`~nipyapi.nifi.models.ControllerServiceEntity`: The ensured controller service
 
     Raises:
         ValueError: If the controller service type is not available on this NiFi,
-            or several controller-level services have the name.
+            several controller-level services have the name, an existing service
+            has another type, several versions are installed and no bundle is
+            given, or the bundle is not installed.
 
     """
     assert isinstance(name, str)
@@ -2268,23 +2382,10 @@ def ensure_management_controller(name, controller_type, properties=None, enable=
     if isinstance(controller, list):
         raise ValueError(f"Several controller-level services are named '{name}'")
     if not controller:
-        cs_type = get_controller_type(controller_type, identifier_type="name", greedy=False)
-        if cs_type is None:
-            raise ValueError(
-                f"Controller service type '{controller_type}' is not available "
-                "on this NiFi instance"
-            )
-        controller = create_management_controller(cs_type, name=name)
-    if properties:
-        # Validate the property keys against the service descriptors (same guard
-        # as elsewhere), so a typo raises instead of silently creating a dynamic
-        # property. auto_disable lets us re-apply to an existing, already-enabled
-        # service (idempotent re-invocation) instead of raising.
-        config = prepare_controller_config(controller, properties)
-        controller = update_controller(controller, update=config, auto_disable=True)
-    if enable:
-        controller = schedule_controller(controller, scheduled=True, refresh=True)
-    return controller
+        controller = create_management_controller(
+            _controller_type_for_create(controller_type, bundle), name=name
+        )
+    return _converge_controller(controller, controller_type, properties, enable)
 
 
 def list_all_controllers(  # pylint: disable=too-many-arguments,too-many-positional-arguments
