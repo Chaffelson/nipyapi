@@ -231,15 +231,19 @@ def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120, skip
         timeout (int): Maximum seconds to wait for both phases (default: 120)
         skip_existing (bool): If True, and a NAR with the same coordinate and
             SHA-256 digest is already installed, return it without uploading.
-            Re-uploading an installed coordinate replaces the NAR, and stops
+            A matching NAR that failed or is still installing is uploaded
+            again. Re-uploading an installed coordinate replaces the NAR, and stops
             and reloads the components using it (default: False)
 
     Returns:
         :class:`~nipyapi.nifi.models.NarSummaryDTO`: Installed NAR summary
 
     Raises:
-        ValueError: If neither file_path nor file_bytes provided, or installation fails
+        ValueError: If neither file_path nor file_bytes provided, installation
+            fails, or with skip_existing the manifest lacks a coordinate field
         FileNotFoundError: If file_path doesn't exist
+        KeyError: With skip_existing, if the file has no ``META-INF/MANIFEST.MF``
+        zipfile.BadZipFile: With skip_existing, if the input is not a zip archive
 
     Example::
 
@@ -265,7 +269,12 @@ def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120, skip
     if skip_existing:
         coord = read_nar_coordinate(file_bytes=file_bytes)
         existing = get_nar_by_coordinate(coord["group"], coord["artifact"], coord["version"])
-        if existing and existing.digest == hashlib.sha256(file_bytes).hexdigest():
+        if (
+            existing
+            and str(existing.state or "").upper() == "INSTALLED"
+            and existing.install_complete
+            and existing.digest == hashlib.sha256(file_bytes).hexdigest()
+        ):
             log.info("NAR already installed with same digest: %s", existing.identifier)
             return existing
 

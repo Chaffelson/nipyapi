@@ -9,6 +9,7 @@ Test classes are organized to maximize fixture reuse:
 - TestProcessorMissingNar: Isolated class for destructive NAR deletion tests
 """
 
+import copy
 import hashlib
 import os
 import tempfile
@@ -241,6 +242,34 @@ class TestUploadNarSkipExisting:
             assert rebuilt.digest == rebuilt_digest
         finally:
             # Whichever upload is installed now holds the coordinate
+            installed = nipyapi.extensions.get_nar_by_coordinate(
+                nar.coordinate.group, nar.coordinate.artifact, nar.coordinate.version)
+            if installed:
+                nipyapi.extensions.delete_nar(installed.identifier, force=True)
+
+    def test_skip_existing_not_ready(self, fix_test_nar, monkeypatch):
+        """A matching NAR that is not fully installed is uploaded again."""
+        nar_path = fix_test_nar(version="0.0.1")
+        nar = nipyapi.extensions.upload_nar(nar_path)
+        try:
+            # NiFi offers no way to hold a NAR in FAILED, so report the
+            # installed one as failed and count the uploads that follow
+            failed = copy.deepcopy(nar)
+            failed.state = "Failed"
+            monkeypatch.setattr(
+                nipyapi.extensions, "get_nar_by_coordinate", lambda *args: failed)
+            uploads = []
+            real_upload = nipyapi.nifi.ControllerApi.upload_nar
+
+            def spy(self, *args, **kwargs):
+                uploads.append(kwargs.get("filename"))
+                return real_upload(self, *args, **kwargs)
+
+            monkeypatch.setattr(nipyapi.nifi.ControllerApi, "upload_nar", spy)
+            reuploaded = nipyapi.extensions.upload_nar(nar_path, skip_existing=True)
+            assert len(uploads) == 1
+            assert reuploaded.install_complete
+        finally:
             installed = nipyapi.extensions.get_nar_by_coordinate(
                 nar.coordinate.group, nar.coordinate.artifact, nar.coordinate.version)
             if installed:
