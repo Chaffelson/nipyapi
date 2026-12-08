@@ -242,6 +242,29 @@ def test_wait_for_request(scenario):
         assert events == ['poll', 'poll', 'delete']
 
 
+@pytest.mark.parametrize('scenario', ['success', 'server'])
+def test_wait_for_request_named_fields(scenario):
+    """A drop request names its DTO attribute and completion field."""
+    events = []
+    finished = nifi.DropRequestDTO(finished=True, failure_reason=(
+        'drop failed' if scenario == 'server' else None))
+    responses = iter([nifi.DropRequestDTO(finished=False), finished])
+
+    def get_request():
+        events.append('poll')
+        return nifi.DropRequestEntity(drop_request=next(responses))
+
+    kwargs = {'nipyapi_delay': 0, 'nipyapi_max_wait': 1,
+              'request_attr': 'drop_request', 'complete_attr': 'finished'}
+    if scenario == 'server':
+        with pytest.raises(ValueError, match='^drop failed$'):
+            utils.wait_for_request(get_request, lambda: events.append('delete'), **kwargs)
+    else:
+        assert utils.wait_for_request(
+            get_request, lambda: events.append('delete'), **kwargs) is finished
+    assert events == ['poll', 'poll', 'delete']
+
+
 def test_wait_for_request_timing(monkeypatch):
     """Delegate timing to the existing polling utility, with runtime defaults."""
     timings = []

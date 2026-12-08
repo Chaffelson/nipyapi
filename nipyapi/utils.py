@@ -497,7 +497,14 @@ def wait_to_complete(test_function, *args, **kwargs):
     raise ValueError("Timed Out waiting for {0} to complete".format(test_function.__name__))
 
 
-def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_max_wait=None):
+def wait_for_request(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    get_request,
+    delete_request,
+    nipyapi_delay=None,
+    nipyapi_max_wait=None,
+    request_attr="request",
+    complete_attr="complete",
+):
     """Wait for a submitted NiFi request and delete it only after completion.
 
     An unfinished request is not deleted on timeout, polling error or interruption:
@@ -506,10 +513,14 @@ def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_ma
 
     Args:
         get_request: Bound callback returning an entity with a request DTO whose
-            complete and failure_reason fields describe the operation.
+            completion and failure_reason fields describe the operation.
         delete_request: Bound callback deleting the submitted request.
         nipyapi_delay (float): Poll interval; defaults to config.short_retry_delay.
         nipyapi_max_wait (float): Timeout; defaults to config.short_max_wait.
+        request_attr (str): Entity attribute holding the request DTO; defaults to
+            "request". A drop request uses "drop_request".
+        complete_attr (str): DTO field that is truthy once the request has
+            completed; defaults to "complete". A drop request uses "finished".
 
     Returns:
         The completed request DTO, retained before deletion.
@@ -521,8 +532,8 @@ def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_ma
     """
 
     def completed():
-        request = get_request().request
-        return request if request.complete else False
+        request = getattr(get_request(), request_attr)
+        return request if getattr(request, complete_attr) else False
 
     result = wait_to_complete(
         completed,
