@@ -1,3 +1,5 @@
+# pylint: disable=C0302
+
 """
 For Managing NiFi Parameter Contexts
 """
@@ -27,6 +29,7 @@ __all__ = [
     "create_parameter_provider",
     "ensure_parameter_provider",
     "delete_parameter_provider",
+    "verify_parameter_provider",
     "update_parameter_provider",
     "fetch_parameter_provider",
     "apply_parameter_provider",
@@ -325,6 +328,53 @@ def delete_parameter_provider(
         return nipyapi.nifi.ParameterProvidersApi().remove_parameter_provider(
             live.id, version=live.revision.version
         )
+
+
+def verify_parameter_provider(provider, properties=None, greedy=True, identifier_type="auto"):
+    """Verify a parameter provider's configuration.
+
+    Verification validates the properties and then runs the provider type's own
+    verification steps, which may contact external systems. NiFi overlays the
+    given properties on the live configuration, so pass only the overrides to
+    test. Read each step's outcome: the request's failure_reason stays None when
+    steps fail.
+
+    Args:
+        provider (ParameterProviderEntity or str): Provider entity, ID, or name.
+        properties (dict): Optional property overrides to verify.
+        greedy (bool): Allow partial name matching.
+        identifier_type (str): "auto", "id", or "name".
+
+    Returns:
+        list[ConfigVerificationResultDTO]: Verification results. Each has
+        verification_step_name, outcome ("SUCCESSFUL"/"FAILED"/"SKIPPED"),
+        and explanation.
+
+    Raises:
+        ValueError: Lookup fails, or the request fails or times out.
+    """
+    live = nipyapi.utils.resolve_entity(
+        provider,
+        get_parameter_provider,
+        nipyapi.nifi.ParameterProviderEntity,
+        strict=True,
+        greedy=greedy,
+        identifier_type=identifier_type,
+    )
+    body = nipyapi.nifi.VerifyConfigRequestEntity(
+        request=nipyapi.nifi.VerifyConfigRequestDTO(
+            component_id=live.id,
+            properties=properties or {},
+        )
+    )
+    api = nipyapi.nifi.ParameterProvidersApi()
+    return nipyapi.canvas._run_verification_request(  # pylint: disable=protected-access
+        live.id,
+        body,
+        api.submit_config_verification_request1,
+        api.get_verification_request1,
+        api.delete_verification_request1,
+    )
 
 
 def fetch_parameter_provider(provider, greedy=True, identifier_type="auto", refresh=True):

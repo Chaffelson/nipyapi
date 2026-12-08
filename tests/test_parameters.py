@@ -196,6 +196,36 @@ def test_delete_parameter_provider_refuses_bound_context(fix_param_provider, fix
     assert parameters.get_parameter_provider(provider.id, 'id') is not None
 
 
+def test_verify_parameter_provider(fix_param_provider):
+    """Returns NiFi's verification step results for the provider."""
+    provider = fix_param_provider.generate('_verify')
+    results = parameters.verify_parameter_provider(provider.component.name)
+    assert results
+    assert all(isinstance(r, conftest.nipyapi.nifi.ConfigVerificationResultDTO) for r in results)
+
+
+def test_verify_parameter_provider_sends_only_overrides(fix_param_provider, monkeypatch):
+    """Only the overrides are sent, never the live properties.
+
+    NiFi overlays the request properties on the live configuration, and resending
+    the live ones would submit '********' for any sensitive value. NiFi does not
+    echo the request, so a spy records it and calls the real method.
+    """
+    provider = fix_param_provider.generate('_verify_sent')
+    nifi = conftest.nipyapi.nifi
+    sent = []
+    real = nifi.ParameterProvidersApi.submit_config_verification_request1
+
+    def spy(self, **kwargs):
+        sent.append(dict(kwargs['body'].request.properties))
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(nifi.ParameterProvidersApi, 'submit_config_verification_request1', spy)
+    overrides = {'include-environment-variables': 'PATH'}
+    parameters.verify_parameter_provider(provider, overrides)
+    assert sent == [overrides]
+
+
 def test_delete_parameter_provider_exact_name(fix_param_provider):
     """A partial name does not match, so nothing is deleted."""
     provider = fix_param_provider.generate('_prov_old')
