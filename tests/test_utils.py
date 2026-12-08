@@ -286,6 +286,41 @@ def test_wait_for_request_timing(monkeypatch):
     ]
 
 
+def test_wait_for_validation_settles(monkeypatch):
+    """Polls past VALIDATING and returns the entity once validation settles."""
+    # Zero delay keeps the polling fast; the delay is not under test
+    monkeypatch.setattr(conftest.nipyapi.config, 'short_retry_delay', 0)
+    states = iter(['VALIDATING', 'VALIDATING', 'VALID'])
+
+    def settling():
+        return nifi.ProcessorEntity(
+            component=nifi.ProcessorDTO(validation_status=next(states)))
+
+    assert utils.wait_for_validation(
+        settling, nipyapi_max_wait=1).component.validation_status == 'VALID'
+
+
+def test_wait_for_validation_times_out(monkeypatch):
+    """Raises once the wait expires while the component is still VALIDATING."""
+    monkeypatch.setattr(conftest.nipyapi.config, 'short_retry_delay', 0)
+
+    def pending():
+        return nifi.ControllerServiceEntity(
+            component=nifi.ControllerServiceDTO(validation_status='VALIDATING'))
+
+    with pytest.raises(ValueError, match='Timed Out'):
+        utils.wait_for_validation(pending, nipyapi_max_wait=0.05)
+
+
+def test_wait_for_validation_live(fix_cont):
+    """Returns the refreshed entity for a real controller service."""
+    cont = fix_cont()
+    result = utils.wait_for_validation(
+        lambda: conftest.nipyapi.canvas.get_controller(cont.id, 'id'))
+    assert result.id == cont.id
+    assert result.component.validation_status != 'VALIDATING'
+
+
 class TestIsUuid:
     """Tests for the is_uuid utility function."""
 

@@ -36,6 +36,7 @@ __all__ = [
     "resolve_schedule_state",
     "wait_to_complete",
     "wait_for_request",
+    "wait_for_validation",
     "is_endpoint_up",
     "set_endpoint",
     "infer_object_label_from_class",
@@ -553,6 +554,40 @@ def wait_for_request(  # pylint: disable=too-many-arguments,too-many-positional-
     if result.failure_reason:
         raise ValueError(result.failure_reason)
     return result
+
+
+def wait_for_validation(get_entity, nipyapi_max_wait=None):
+    """Wait until a component's validation_status is no longer VALIDATING.
+
+    Reads entity.component.validation_status, which processor, controller
+    service, parameter provider and registry client DTOs all carry. This only
+    waits for NiFi to finish validating; it does not run the verify_* checks.
+    NiFi's own start and enable calls already retry while a component is
+    validating, so call this when you need the settled status itself.
+
+    Args:
+        get_entity: Zero-argument callable returning a fresh component entity.
+        nipyapi_max_wait (float): Timeout; defaults to config.long_max_wait,
+            because slow validations (a service that contacts an external
+            system) are what this waits for.
+
+    Returns:
+        The refreshed entity, whose status is VALID, INVALID or similar.
+
+    Raises:
+        ValueError: Timed out while still VALIDATING.
+    """
+
+    def validated():
+        entity = get_entity()
+        return entity if entity.component.validation_status != "VALIDATING" else False
+
+    return wait_to_complete(
+        validated,
+        nipyapi_max_wait=(
+            nipyapi.config.long_max_wait if nipyapi_max_wait is None else nipyapi_max_wait
+        ),
+    )
 
 
 def is_endpoint_up(endpoint_url):  # pylint: disable=too-many-return-statements
