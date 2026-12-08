@@ -919,6 +919,34 @@ def test_list_flows_default_root():
             os.environ["NIFI_PROCESS_GROUP_ID"] = old_val
 
 
+def test_list_flows_unversioned_new_keys(fix_pg):
+    """An unversioned group has empty registry ids and string run counts."""
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent, suffix='_child')
+    for descendants in (False, True):
+        result = ci.list_flows(process_group_id=parent.id, descendants=descendants)
+        entry = next(e for e in result["process_groups"] if e["id"] == child.id)
+        assert entry["registry_id"] == entry["bucket_id"] == entry["flow_id"] == ""
+        assert entry["running_count"] == "0"
+        assert entry["stopped_count"] == "0"
+
+
+def test_list_flows_versioned_ids(fix_deployed_git_flow):
+    """A versioned group reports its registry, bucket and flow ids."""
+    import nipyapi
+
+    flow = fix_deployed_git_flow
+    root_id = nipyapi.canvas.get_root_pg_id()
+    for descendants in (False, True):
+        result = ci.list_flows(process_group_id=root_id, descendants=descendants)
+        entry = next(e for e in result["process_groups"] if e["id"] == flow.pg.id)
+        assert entry["registry_id"] == flow.client.id
+        assert entry["bucket_id"] == flow.bucket_id
+        assert entry["flow_id"] == flow.flow_id
+        assert entry["running_count"].isdigit()
+        assert entry["stopped_count"].isdigit()
+
+
 def test_change_flow_version_missing_pg_id():
     """Test change_flow_version without process_group_id raises error."""
     old_val = os.environ.pop("NIFI_PROCESS_GROUP_ID", None)
