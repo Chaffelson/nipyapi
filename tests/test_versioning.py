@@ -1054,3 +1054,30 @@ def test_verify_registry_client(fix_git_reg_client):
     results = versioning.verify_registry_client(client.component.name)
     assert results
     assert all(isinstance(r, nifi.ConfigVerificationResultDTO) for r in results)
+
+
+def test_update_registry_client_sends_only_requested(fix_reg_client, monkeypatch):
+    """Only the requested properties are sent, never the read-back set.
+
+    A sensitive value reads back masked, so resending the read-back set would
+    store the mask as the secret. A token and its mask both read back as
+    '********', so a spy records the sent keys and calls the real method.
+    """
+    client = fix_reg_client.generate('_update_only')
+    sent = []
+    real_update = nifi.ControllerApi.update_flow_registry_client
+
+    def spy(self, body, id, **kwargs):  # pylint: disable=redefined-builtin
+        sent.append(set(body.component.properties))
+        return real_update(self, body, id, **kwargs)
+
+    monkeypatch.setattr(nifi.ControllerApi, 'update_flow_registry_client', spy)
+    versioning.update_registry_client(client, properties={'Default Branch': 'develop'})
+    assert sent == [{'Default Branch'}]
+
+
+def test_update_registry_client_keeps_token(fix_git_reg_client):
+    """A client with a token still reaches its repository after another property is updated."""
+    client = fix_git_reg_client.generate('_update_token')
+    versioning.update_registry_client(client, properties={'Default Branch': 'main'})
+    assert versioning.list_git_registry_buckets(client.id)

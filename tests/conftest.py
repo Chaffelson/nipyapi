@@ -61,6 +61,13 @@ test_parameter_context_name = test_basename + "_parameter_context"
 test_ssl_controller_name = test_basename + "_ssl_controller"
 test_git_registry_client_name = test_basename + "_git_reg_client"
 test_github_registry_client_type = "org.apache.nifi.github.GitHubFlowRegistryClient"
+test_github_registry_client_properties = {
+    'GitHub API URL': 'https://api.github.com/',
+    'Repository Owner': 'test-owner',
+    'Repository Name': 'test-repo',
+    'Authentication Type': 'NONE',
+    'Default Branch': 'main',
+}
 test_param_provider_name = test_basename + "_param_provider"
 test_param_provider_type = "org.apache.nifi.parameter.EnvironmentVariableParameterProvider"
 test_controller_name = test_basename + "_cs"
@@ -930,6 +937,28 @@ def get_git_registry_version_v1():
         provider='github'
     )
 
+
+
+@pytest.fixture(name='fix_reg_client')
+def fixture_registry_client(request):
+    """Create registry clients without credentials; a GitHub client by default.
+
+    Pass uri with reg_type=None for a NiFi Registry client.
+    """
+    class Dummy:
+        def generate(self, suffix='', reg_type=test_github_registry_client_type, uri=None):
+            properties = None
+            if reg_type == test_github_registry_client_type:
+                properties = dict(test_github_registry_client_properties)
+            return nipyapi.versioning.create_registry_client(
+                name=test_registry_client_name + suffix,
+                uri=uri,
+                reg_type=reg_type,
+                properties=properties,
+            )
+
+    request.addfinalizer(remove_test_registry_client)
+    return Dummy()
 
 
 @pytest.fixture(name='fix_git_reg_client', scope='function')

@@ -216,14 +216,16 @@ def update_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     """
     Updates an existing Registry Client's configuration.
 
-    This function merges provided properties with existing ones, allowing
-    partial updates. Sensitive properties (e.g., tokens) are always applied
-    if provided, since existing values cannot be inspected for comparison.
+    Only the requested properties are sent; NiFi keeps the others as they
+    are. Read-back values are never sent, because a sensitive value reads
+    back masked and would replace the stored secret. A property sent as None
+    is removed only if it is not required. Switching Authentication Type
+    leaves the inactive credential stored but unused.
 
     Args:
         client (FlowRegistryClientEntity or str): The client to update,
             as a FlowRegistryClientEntity object, client ID, or client name.
-        properties (dict, optional): Properties to update. Merged with existing.
+        properties (dict, optional): Properties to update. Others are kept.
         description (str, optional): New description. If None, keeps existing.
         refresh (bool): Whether to refresh the object before action to get
             current revision. Defaults to True.
@@ -256,16 +258,11 @@ def update_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     )
 
     with nipyapi.utils.rest_exceptions():
-        # Refresh to get current revision and properties
+        # Refresh to get current revision
         if refresh:
             target = nipyapi.nifi.ControllerApi().get_flow_registry_client(client.id)
         else:
             target = client
-
-        # Merge properties: existing + provided (provided wins)
-        merged_properties = dict(target.component.properties or {})
-        if properties:
-            merged_properties.update(properties)
 
         # Use provided description or keep existing
         new_description = description if description is not None else target.component.description
@@ -276,7 +273,7 @@ def update_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
             name=target.component.name,
             type=target.component.type,
             description=new_description,
-            properties=merged_properties,
+            properties=dict(properties or {}),
         )
 
         update_entity = nipyapi.nifi.FlowRegistryClientEntity(
