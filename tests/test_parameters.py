@@ -71,6 +71,35 @@ def test_update_parameter_provider(fix_param_provider):
         parameters.update_parameter_provider(provider, {'not-a-property': 'unused'})
 
 
+def test_create_parameter_provider(fix_param_provider):
+    """Create sends the given properties."""
+    r = parameters.create_parameter_provider(
+        conftest.test_param_provider_name + '_create',
+        conftest.test_param_provider_type,
+        {'parameter-group-name': 'created'},
+    )
+    assert r.component.properties['parameter-group-name'] == 'created'
+
+
+def test_create_parameter_provider_bundle_dict(fix_param_provider):
+    """The bundle may be given in the dict form of a BundleDTO."""
+    provider_type = conftest.test_param_provider_type
+    bundle = parameters.get_parameter_provider_type(provider_type, greedy=False).bundle
+    r = parameters.create_parameter_provider(
+        conftest.test_param_provider_name + '_create', provider_type, bundle=bundle.to_dict())
+    assert r.component.bundle.version == bundle.version
+
+
+def test_create_parameter_provider_rejected(fix_param_provider):
+    """A NiFi rejection reaches the caller as ValueError."""
+    provider_type = conftest.test_param_provider_type
+    bundle = parameters.get_parameter_provider_type(provider_type, greedy=False).bundle
+    with pytest.raises(ValueError):
+        parameters.create_parameter_provider(
+            conftest.test_param_provider_name + '_unknown', provider_type,
+            bundle=dict(bundle.to_dict(), version='9.9.9'))
+
+
 def test_fetch_parameter_provider(fix_param_provider):
     """Fetch stages only the configured group and refreshes the provider revision."""
     provider = fix_param_provider.generate()

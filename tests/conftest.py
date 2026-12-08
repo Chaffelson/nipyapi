@@ -60,6 +60,8 @@ test_ver_export_filename = test_basename + "_ver_flow_export"
 test_parameter_context_name = test_basename + "_parameter_context"
 test_ssl_controller_name = test_basename + "_ssl_controller"
 test_git_registry_client_name = test_basename + "_git_reg_client"
+test_param_provider_name = test_basename + "_param_provider"
+test_param_provider_type = "org.apache.nifi.parameter.EnvironmentVariableParameterProvider"
 
 test_user_name = test_basename + '_user'
 test_user_group_name = test_basename + '_user_group'
@@ -391,7 +393,7 @@ def remove_test_parameter_providers():
     handle = nipyapi.nifi.ParameterProvidersApi()
     providers = nipyapi.nifi.FlowApi().get_parameter_providers().parameter_providers
     for provider in providers:
-        if provider.component.name.startswith(test_basename + '_param_provider'):
+        if provider.component.name.startswith(test_param_provider_name):
             live = handle.get_parameter_provider(provider.id)
             handle.remove_parameter_provider(live.id, version=live.revision.version)
     return None
@@ -402,11 +404,6 @@ def fixture_parameter_provider(request):
     """Create providers restricted to the harmless HOME environment variable."""
     class Dummy:
         def generate(self, suffix='', properties=None):
-            provider_type = next(
-                item for item in nipyapi.nifi.FlowApi()
-                .get_parameter_provider_types().parameter_provider_types
-                if item.type == 'org.apache.nifi.parameter.EnvironmentVariableParameterProvider'
-            )
             configuration = {
                 'parameter-group-name': test_parameter_context_name + '_provider' + suffix,
                 'environment-variable-inclusion-strategy': 'comma-separated',
@@ -414,16 +411,10 @@ def fixture_parameter_provider(request):
             }
             if properties:
                 configuration.update(properties)
-            return nipyapi.nifi.ControllerApi().create_parameter_provider(
-                nipyapi.nifi.ParameterProviderEntity(
-                    revision=nipyapi.nifi.RevisionDTO(version=0),
-                    component=nipyapi.nifi.ParameterProviderDTO(
-                        name=test_basename + '_param_provider' + suffix,
-                        type=provider_type.type,
-                        bundle=provider_type.bundle,
-                        properties=configuration,
-                    ),
-                )
+            return nipyapi.parameters.create_parameter_provider(
+                test_param_provider_name + suffix,
+                test_param_provider_type,
+                configuration,
             )
 
     def cleanup():

@@ -24,6 +24,7 @@ __all__ = [
     "get_parameter_provider",
     "list_all_parameter_provider_types",
     "get_parameter_provider_type",
+    "create_parameter_provider",
     "update_parameter_provider",
     "fetch_parameter_provider",
     "apply_parameter_provider",
@@ -111,6 +112,41 @@ def get_parameter_provider_type(identifier, identifier_type="name", greedy=True)
     if types:
         return nipyapi.utils.filter_obj(types, identifier, identifier_type, greedy=greedy)
     return types
+
+
+def create_parameter_provider(name, provider_type, properties=None, bundle=None):
+    """Create a parameter provider.
+
+    NiFi does not require provider names to be unique, so a duplicate name
+    creates another provider. Properties are sent as given; a provider created
+    with invalid properties is returned with its validation errors.
+
+    Args:
+        name (str): Name for the new provider.
+        provider_type (str): Full provider class name, for example
+            "org.apache.nifi.parameter.EnvironmentVariableParameterProvider".
+        properties (dict): Optional property names and values.
+        bundle (BundleDTO or dict): Optional bundle with group, artifact and
+            version. When omitted, NiFi chooses the bundle and rejects a type
+            with several installed versions.
+
+    Returns:
+        ParameterProviderEntity: The new provider.
+
+    Raises:
+        ValueError: NiFi rejects the request, for example an unknown bundle.
+    """
+    if isinstance(bundle, dict):
+        bundle = nipyapi.nifi.BundleDTO(**bundle)
+    with nipyapi.utils.rest_exceptions():
+        return nipyapi.nifi.ControllerApi().create_parameter_provider(
+            body=nipyapi.nifi.ParameterProviderEntity(
+                revision=nipyapi.nifi.RevisionDTO(version=0),
+                component=nipyapi.nifi.ParameterProviderDTO(
+                    name=name, type=provider_type, properties=properties, bundle=bundle
+                ),
+            )
+        )
 
 
 def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-positional-arguments
