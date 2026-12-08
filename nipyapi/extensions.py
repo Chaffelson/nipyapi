@@ -10,6 +10,7 @@ NAR Functions:
     - get_nar() - Get summary of a specific NAR
     - get_nar_details() - Get component types in a NAR
     - get_nar_by_coordinate() - Find NAR by Maven coordinate
+    - read_nar_coordinate() - Read a NAR file's coordinate from its manifest
     - download_nar() - Download a NAR file
     - delete_nar() - Remove an installed NAR
 
@@ -38,8 +39,10 @@ Example::
     >>> proc = nipyapi.extensions.wait_for_processor_init(proc)
 """
 
+import io
 import logging
 import os
+import zipfile
 
 import nipyapi
 
@@ -152,6 +155,61 @@ def get_nar_by_coordinate(group, artifact, version=None):
     if version is not None:
         return matches[0] if matches else None
     return matches if matches else None
+
+
+def read_nar_coordinate(file_path=None, file_bytes=None):
+    """
+    Read a NAR file's Maven coordinate from its ``META-INF/MANIFEST.MF``.
+
+    Manifest continuation lines (a line starting with a single space) are
+    joined to the previous value.
+
+    Args:
+        file_path (str, optional): Path to NAR file on disk
+        file_bytes (bytes, optional): NAR file contents as bytes
+
+    Returns:
+        dict: ``{'group': ..., 'artifact': ..., 'version': ...}`` from the
+            ``Nar-Group``, ``Nar-Id`` and ``Nar-Version`` manifest fields
+
+    Raises:
+        ValueError: If neither file_path nor file_bytes is provided, or if any
+            coordinate field is missing from the manifest
+        FileNotFoundError: If file_path doesn't exist
+        KeyError: If the file has no ``META-INF/MANIFEST.MF``
+        zipfile.BadZipFile: If the input is not a zip archive
+
+    Example::
+
+        >>> coord = nipyapi.extensions.read_nar_coordinate('/path/to/my.nar')
+        >>> nipyapi.extensions.get_nar_by_coordinate(
+        ...     coord['group'], coord['artifact'], coord['version']
+        ... )
+    """
+    if file_path is None and file_bytes is None:
+        raise ValueError("Either file_path or file_bytes must be provided")
+    if file_path is not None and not os.path.exists(file_path):
+        raise FileNotFoundError(f"NAR file not found: {file_path}")
+
+    source = file_path if file_path is not None else io.BytesIO(file_bytes)
+    with zipfile.ZipFile(source) as zf:
+        raw = zf.read("META-INF/MANIFEST.MF").decode("utf-8")
+
+    fields = {}
+    key = None
+    for line in raw.splitlines():
+        if line.startswith(" ") and key is not None:
+            fields[key] += line[1:]
+        elif ":" in line:
+            key, value = line.split(":", 1)
+            key = key.strip()
+            fields[key] = value.lstrip()
+
+    names = {"group": "Nar-Group", "artifact": "Nar-Id", "version": "Nar-Version"}
+    missing = [field for field in names.values() if not fields.get(field)]
+    if missing:
+        raise ValueError(f"NAR manifest is missing: {', '.join(missing)}")
+    return {name: fields[field] for name, field in names.items()}
 
 
 def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120):

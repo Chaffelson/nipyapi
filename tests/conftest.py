@@ -1,6 +1,7 @@
 """Configuration fixtures for pytest for `nipyapi` package."""
 
 import functools
+import io
 import logging
 import os
 import tempfile
@@ -78,6 +79,7 @@ test_nars_dir = os.path.join(os.path.dirname(__file__), 'resources', 'test_nars'
 test_multi_version_service_type = 'nipyapi.test.MultiVersionTestService'
 test_multi_version_service_versions = ('1.0.0', '1.0.1')
 test_multi_version_service_property = 'Greeting'
+test_nar_group = 'nipyapi.test'
 
 test_user_name = test_basename + '_user'
 test_user_group_name = test_basename + '_user_group'
@@ -1251,7 +1253,7 @@ def create_test_nar(version="0.0.1", processor_name="NipyapiTestProcessor", vali
         Created-By: nipyapi-test
         Build-Timestamp: 2025-01-01T00:00:00Z
         Nar-Id: {module_name}-nar
-        Nar-Group: nipyapi.test
+        Nar-Group: {test_nar_group}
         Nar-Version: {nar_version}
     """)
 
@@ -1298,6 +1300,17 @@ class {processor_name}(FlowFileTransform):
 
     log.debug("Created test NAR: %s (version=%s)", nar_path, nar_version)
     return nar_path
+
+
+def create_manifest_nar(manifest):
+    """Return the bytes of a NAR containing only the given manifest text.
+
+    For tests of manifest parsing; the result cannot be installed.
+    """
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", manifest)
+    return buf.getvalue()
 
 
 def _test_name_to_processor_name(test_name):

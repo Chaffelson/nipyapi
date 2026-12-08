@@ -15,6 +15,7 @@ import tempfile
 import pytest
 
 import nipyapi
+from tests import conftest
 
 pytestmark = pytest.mark.usefixtures("fix_profiles")
 
@@ -155,6 +156,57 @@ class TestUploadDeleteNar:
 
         finally:
             nipyapi.extensions.delete_nar(nar_id)
+
+
+class TestReadNarCoordinate:
+    """Tests for read_nar_coordinate function."""
+
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    def test_read_nar_coordinate(self, fix_test_nar, as_bytes):
+        """read_nar_coordinate reads the coordinate from a NAR path or its bytes."""
+        nar_path = fix_test_nar(version="0.0.1", processor_name="CoordProc")
+        if as_bytes:
+            with open(nar_path, "rb") as f:
+                coord = nipyapi.extensions.read_nar_coordinate(file_bytes=f.read())
+        else:
+            coord = nipyapi.extensions.read_nar_coordinate(nar_path)
+        assert coord == {
+            "group": conftest.test_nar_group,
+            "artifact": "coordproc-nar",
+            "version": "0.0.1",
+        }
+
+    def test_read_nar_coordinate_continuation_line(self):
+        """A folded manifest value is joined with its continuation line."""
+        nar_bytes = conftest.create_manifest_nar(
+            "Manifest-Version: 1.0\r\n"
+            "Nar-Group: org.example.a.very.long.group.name.that.needs.foldi\r\n"
+            " ng.across.lines\r\n"
+            "Nar-Id: example-nar\r\n"
+            "Nar-Version: 1.2.3\r\n"
+        )
+        coord = nipyapi.extensions.read_nar_coordinate(file_bytes=nar_bytes)
+        assert coord["group"] == (
+            "org.example.a.very.long.group.name.that.needs.folding.across.lines"
+        )
+        assert coord["artifact"] == "example-nar"
+        assert coord["version"] == "1.2.3"
+
+    def test_read_nar_coordinate_missing_field(self):
+        """A manifest missing coordinate fields raises naming them."""
+        nar_bytes = conftest.create_manifest_nar("Manifest-Version: 1.0\nNar-Id: x-nar\n")
+        with pytest.raises(ValueError, match="Nar-Group, Nar-Version"):
+            nipyapi.extensions.read_nar_coordinate(file_bytes=nar_bytes)
+
+    def test_read_nar_coordinate_requires_source(self):
+        """read_nar_coordinate needs file_path or file_bytes."""
+        with pytest.raises(ValueError, match="Either file_path or file_bytes"):
+            nipyapi.extensions.read_nar_coordinate()
+
+    def test_read_nar_coordinate_missing_file(self, tmp_path):
+        """A file_path that does not exist raises FileNotFoundError."""
+        with pytest.raises(FileNotFoundError):
+            nipyapi.extensions.read_nar_coordinate(str(tmp_path / "missing.nar"))
 
 
 class TestNarWithNoProcessors:

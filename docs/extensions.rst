@@ -80,6 +80,9 @@ Or via CLI:
 
 The function returns only after the NAR is fully installed and ready to deploy components from.
 
+``read_nar_coordinate()`` reads a NAR's coordinate from its manifest without
+uploading it, for example to look it up with ``get_nar_by_coordinate()`` first.
+
 Getting NAR Details
 -------------------
 
@@ -490,6 +493,8 @@ Extensions Module Functions
      - Find NAR by Maven coordinates
    * - ``upload_nar(file_path, timeout=120)``
      - Upload NAR and wait for installation
+   * - ``read_nar_coordinate(file_path)``
+     - Read a NAR's Maven coordinate from its manifest
    * - ``download_nar(identifier, file_path)``
      - Download NAR to local file
    * - ``delete_nar(identifier, force=False)``
