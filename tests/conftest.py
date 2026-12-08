@@ -598,6 +598,20 @@ def fixture_context(request):
     return Dummy()
 
 
+@pytest.fixture(name='fix_inheritance_targets')
+def fixture_inheritance_targets(fix_context):
+    """A target context inheriting first then second, and an uninherited third."""
+    FixtureInheritanceTargets = namedtuple(
+        'FixtureInheritanceTargets', ('target', 'first', 'second', 'third')
+    )
+    target, first, second, third = (
+        fix_context.generate(test_parameter_context_name + suffix)
+        for suffix in ('_target', '_first', '_second', '_third')
+    )
+    nipyapi.parameters.set_inherited_parameter_contexts(target, [first, second], mode='replace')
+    return FixtureInheritanceTargets(target=target, first=first, second=second, third=third)
+
+
 @pytest.fixture(name='fix_inherited_context_hierarchy', scope='function')
 def fixture_inherited_context_hierarchy(request, fix_pg, fix_context):
     """

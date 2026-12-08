@@ -314,6 +314,23 @@ def test_set_inherited_parameter_contexts(fix_context, fix_inherited_context_hie
     ]
 
 
+def test_set_inherited_parameter_contexts_append(fix_inheritance_targets):
+    """Append adds missing contexts at the end and leaves present ones in place."""
+    t = fix_inheritance_targets
+    parameters.set_inherited_parameter_contexts(t.target, [t.third, t.first], mode='append')
+    live = parameters.get_parameter_context(t.target.id, 'id')
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [
+        t.first.id, t.second.id, t.third.id]
+
+
+def test_set_inherited_parameter_contexts_remove(fix_inheritance_targets):
+    """Remove keeps the rest in order and skips listed contexts that are not inherited."""
+    t = fix_inheritance_targets
+    parameters.set_inherited_parameter_contexts(t.target, [t.first, t.third], mode='remove')
+    live = parameters.get_parameter_context(t.target.id, 'id')
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [t.second.id]
+
+
 def test_inheritance_uses_live_context(fix_inherited_context_hierarchy, fix_context):
     """A stale context entity cannot drop inheritance added after it was read."""
     hierarchy = fix_inherited_context_hierarchy
@@ -558,7 +575,7 @@ def test_parameter_helper_argument_validation(fix_param_provider, fix_context):
     context = fix_context.generate()
     parameters.upsert_parameter_to_context(context, parameters.prepare_parameter('KEY', 'v', sensitive=True))
     with pytest.raises(ValueError, match='mode'):
-        parameters.set_inherited_parameter_contexts(context, [], mode='append')
+        parameters.set_inherited_parameter_contexts(context, [], mode='insert')
     with pytest.raises(TypeError, match='inherited'):
         parameters.set_inherited_parameter_contexts(context, context.id)
     with pytest.raises(ValueError, match='inherit itself'):

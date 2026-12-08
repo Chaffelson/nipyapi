@@ -807,8 +807,8 @@ def _submit_parameter_context_update(context, component):
 
 
 def _inherited_context_references(context, inherited, mode, greedy, identifier_type):
-    if mode not in ("prepend", "replace"):
-        raise ValueError("mode must be prepend or replace")
+    if mode not in ("prepend", "replace", "append", "remove"):
+        raise ValueError("mode must be prepend, replace, append or remove")
     if not isinstance(inherited, (list, tuple)):
         raise TypeError("inherited must be a list of contexts, IDs, or names")
     resolved = [
@@ -822,8 +822,14 @@ def _inherited_context_references(context, inherited, mode, greedy, identifier_t
         )
         for item in inherited
     ]
+    current = context.component.inherited_parameter_contexts or []
     if mode == "prepend":
-        resolved += context.component.inherited_parameter_contexts or []
+        resolved += current
+    elif mode == "append":
+        resolved = current + resolved
+    elif mode == "remove":
+        removed = {item.id for item in resolved}
+        resolved = [item for item in current if item.id not in removed]
     references = []
     seen = set()
     for item in resolved:
@@ -845,17 +851,23 @@ def _inherited_context_references(context, inherited, mode, greedy, identifier_t
 def set_inherited_parameter_contexts(
     context, inherited, mode="prepend", greedy=True, identifier_type="auto"
 ):
-    """Prepend or replace inherited contexts without changing local parameters.
+    """Prepend, replace, append or remove inherited contexts without changing local parameters.
 
     The target is always re-read, so the update is built from its current
     inheritance rather than from a supplied entity.
+
+    Precedence: a context's own parameters win, then inherited contexts in
+    order, so the earliest inherited context wins a name conflict.
 
     Args:
         context (ParameterContextEntity or str): Target context, ID, or name.
         inherited (list): Context entities, IDs, or names in precedence order.
         mode (str): "prepend" puts the listed contexts first, in the given order, including
             any already inherited, and keeps the others after them; "replace" removes
-            the others.
+            the others; "append" keeps the current order and adds the listed
+            contexts not already inherited at the end, in the given order;
+            "remove" drops the listed contexts, keeps the rest in order, and
+            skips listed contexts that are not inherited.
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name" for string identifiers.
 
