@@ -1033,6 +1033,21 @@ def test_ensure_controller_type_mismatch(fix_pg, fix_multi_version_service):
         canvas.ensure_controller(parent, name, "org.apache.nifi.csv.CSVReader")
 
 
+def test_ensure_controller_allow_dynamic(fix_pg, fix_multi_version_service):
+    """An unknown property name raises unless allow_dynamic is set."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    with pytest.raises(ValueError, match="my.dynamic.prop"):
+        canvas.ensure_controller(
+            parent, name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+            enable=False, bundle=mv.v1_bundle)
+    r = canvas.ensure_controller(
+        parent, name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+        enable=False, bundle=mv.v1_bundle, allow_dynamic=True)
+    assert r.component.properties['my.dynamic.prop'] == 'value'
+
+
 # Management (controller-level) controller service type available on stock NiFi
 _MGMT_CS_TYPE = (
     "org.apache.nifi.web.client.provider.service.StandardWebClientServiceProvider"
@@ -1148,6 +1163,20 @@ def test_ensure_management_controller_type_mismatch(fix_multi_version_service):
     canvas.ensure_management_controller(name, mv.type_name, enable=False, bundle=mv.v1_bundle)
     with pytest.raises(ValueError, match="has type"):
         canvas.ensure_management_controller(name, _MGMT_CS_TYPE)
+
+
+def test_ensure_management_controller_allow_dynamic(fix_multi_version_service):
+    """An unknown property name raises unless allow_dynamic is set."""
+    mv = fix_multi_version_service
+    name = conftest.test_mgmt_controller_name + "_dynamic"
+    with pytest.raises(ValueError, match="my.dynamic.prop"):
+        canvas.ensure_management_controller(
+            name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+            enable=False, bundle=mv.v1_bundle)
+    r = canvas.ensure_management_controller(
+        name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+        enable=False, bundle=mv.v1_bundle, allow_dynamic=True)
+    assert r.component.properties['my.dynamic.prop'] == 'value'
 
 
 def test_management_controller_crud():

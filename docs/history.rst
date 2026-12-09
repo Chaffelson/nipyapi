@@ -21,7 +21,7 @@ History
 - **Parameter providers**: new ``create_parameter_provider``, ``ensure_parameter_provider``, ``delete_parameter_provider`` and ``verify_parameter_provider``. ``ensure_parameter_provider`` matches the name exactly and writes only on change. ``delete_parameter_provider`` defaults to an exact match, and with ``delete_contexts=True`` deletes the provider's contexts first, inheritors first, refusing while anything else uses one.
 - **set_inherited_parameter_contexts**: new ``append`` and ``remove`` modes. A context's own parameters take precedence, then inherited contexts in order.
 - **purge_process_group(bulk=True)**: drops FlowFiles from every connection in the group and its child groups with one request, returned as a one-item list.
-- **ensure_controller**: gets or creates a process-group controller service by exact name, writing only on change. Both controller ensures take a ``bundle`` to choose between installed versions of a type.
+- **ensure_controller**: gets or creates a process-group controller service by exact name, writing only on change. Both controller ensures take a ``bundle`` to choose between installed versions of a type, and an ``allow_dynamic`` flag to set properties the type does not define.
 - **deploy_git_registry_flow**: new ``name`` argument names the deployed process group.
 - **verify_registry_client**: runs NiFi's verification for a flow registry client and returns the step results.
 - **extensions.read_nar_coordinate**: reads a NAR's Maven coordinate from its manifest. ``upload_nar`` has a new ``skip_existing`` argument that returns an installed NAR with the same coordinate and SHA-256 digest instead of re-uploading it.

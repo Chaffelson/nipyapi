@@ -2183,7 +2183,7 @@ def _controller_type_for_create(controller_type, bundle=None):
     )
 
 
-def _converge_controller(controller, controller_type, properties, enable):
+def _converge_controller(controller, controller_type, properties, enable, allow_dynamic=False):
     """Write changed properties and enable an ensured controller service only when needed."""
     if controller.component.type != controller_type:
         raise ValueError(
@@ -2192,9 +2192,9 @@ def _converge_controller(controller, controller_type, properties, enable):
         )
     if nipyapi.utils.needs_property_write(controller.component, properties):
         # prepare_controller_config validates the keys against the descriptors, so a
-        # typo raises instead of creating a dynamic property; auto_disable lets an
-        # enabled service be reconfigured.
-        config = prepare_controller_config(controller, properties)
+        # typo raises instead of creating a dynamic property unless allow_dynamic;
+        # auto_disable lets an enabled service be reconfigured.
+        config = prepare_controller_config(controller, properties, allow_dynamic=allow_dynamic)
         controller = update_controller(controller, update=config, auto_disable=True)
     if enable and controller.component.state != "ENABLED":
         controller = schedule_controller(controller, scheduled=True, refresh=True)
@@ -2202,7 +2202,14 @@ def _converge_controller(controller, controller_type, properties, enable):
 
 
 def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-    parent_pg, name, controller_type, properties=None, enable=True, bundle=None
+    parent_pg,
+    name,
+    controller_type,
+    properties=None,
+    enable=True,
+    bundle=None,
+    *,
+    allow_dynamic=False,
 ):
     """Get or create a controller service in a process group by exact name.
 
@@ -2225,6 +2232,9 @@ def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional
         enable (bool): Enable the service if it is not enabled. Defaults to True.
         bundle (BundleDTO or dict): Optional bundle, used when creating; a dict
             needs group, artifact and version.
+        allow_dynamic (bool): Allow property names the service type does not
+            define, creating them as dynamic properties. Defaults to False, so an
+            unknown name raises.
 
     Returns:
         ControllerServiceEntity: The created, updated or unchanged service.
@@ -2232,7 +2242,8 @@ def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional
     Raises:
         ValueError: Several services have the name, an existing service has another
             type, the type is not installed, several versions are installed and no
-            bundle is given, or the bundle is not installed.
+            bundle is given, the bundle is not installed, or a property name is
+            unknown and allow_dynamic is False.
     """
     assert isinstance(parent_pg, nipyapi.nifi.ProcessGroupEntity)
     assert isinstance(name, str)
@@ -2250,7 +2261,7 @@ def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional
         controller = create_controller(
             parent_pg, _controller_type_for_create(controller_type, bundle), name=name
         )
-    return _converge_controller(controller, controller_type, properties, enable)
+    return _converge_controller(controller, controller_type, properties, enable, allow_dynamic)
 
 
 def list_all_management_controllers():
@@ -2341,7 +2352,9 @@ def create_management_controller(controller, name=None):
         )
 
 
-def ensure_management_controller(name, controller_type, properties=None, enable=True, bundle=None):
+def ensure_management_controller(  # pylint: disable=too-many-arguments
+    name, controller_type, properties=None, enable=True, bundle=None, *, allow_dynamic=False
+):
     """
     Ensure a controller-level (management) Controller Service exists, is
     configured, and (optionally) enabled. Idempotent by name.
@@ -2364,6 +2377,9 @@ def ensure_management_controller(name, controller_type, properties=None, enable=
         enable (bool): Whether to enable the service (default True).
         bundle (BundleDTO or dict, optional): Bundle to use when creating; a
             dict needs group, artifact and version.
+        allow_dynamic (bool): Allow property names the service type does not
+            define, creating them as dynamic properties. Defaults to False, so an
+            unknown name raises.
 
     Returns:
         :class:`~nipyapi.nifi.models.ControllerServiceEntity`: The ensured controller service
@@ -2372,7 +2388,8 @@ def ensure_management_controller(name, controller_type, properties=None, enable=
         ValueError: If the controller service type is not available on this NiFi,
             several controller-level services have the name, an existing service
             has another type, several versions are installed and no bundle is
-            given, or the bundle is not installed.
+            given, the bundle is not installed, or a property name is unknown and
+            allow_dynamic is False.
 
     """
     assert isinstance(name, str)
@@ -2385,7 +2402,7 @@ def ensure_management_controller(name, controller_type, properties=None, enable=
         controller = create_management_controller(
             _controller_type_for_create(controller_type, bundle), name=name
         )
-    return _converge_controller(controller, controller_type, properties, enable)
+    return _converge_controller(controller, controller_type, properties, enable, allow_dynamic)
 
 
 def list_all_controllers(  # pylint: disable=too-many-arguments,too-many-positional-arguments
