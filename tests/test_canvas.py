@@ -221,6 +221,21 @@ def test_schedule_process_group(fix_proc, fix_pg):
         )
 
 
+def test_schedule_process_group_stop_timeout(fix_pg, fix_proc, monkeypatch):
+    """A stop whose threads do not halt in time names the busy processors."""
+    f_pg = fix_pg.generate()
+    proc = fix_proc.generate(parent_pg=f_pg, kind='ExecuteProcess')
+    canvas.update_processor(proc, nifi.ProcessorConfigDTO(
+        properties={'Command': 'sleep', 'Command Arguments': '5'}))
+    canvas.schedule_process_group(f_pg.id, True)
+    utils.wait_to_complete(
+        lambda: canvas.get_processor(proc.id, 'id').status.aggregate_snapshot.active_thread_count,
+        nipyapi_max_wait=10)
+    monkeypatch.setattr(config, 'long_max_wait', 0)
+    with pytest.raises(ValueError, match=f"active threads: {proc.component.name} \\(id={proc.id}\\)"):
+        canvas.schedule_process_group(f_pg.id, False)
+
+
 def test_update_process_group(fix_pg):
     f_pg1 = fix_pg.generate()
     # Test updating comments
@@ -1265,6 +1280,19 @@ def test_schedule_controller(fix_pg, fix_cont):
         r5.component.name, False, identifier_type="name", greedy=False
     )
     assert r6.component.state == 'DISABLED'
+
+
+def test_schedule_all_controllers_timeout_names_pending(fix_pg, monkeypatch):
+    """A state wait that times out names the services not yet in the state."""
+    f_pg = fix_pg.generate()
+    pending = nifi.ControllerServiceEntity(
+        id='pending-id',
+        component=nifi.ControllerServiceDTO(
+            name='pending', state='ENABLING', validation_status='VALID'))
+    monkeypatch.setattr(canvas, 'list_all_controllers', lambda *args, **kwargs: [pending])
+    monkeypatch.setattr(config, 'long_max_wait', 0)
+    with pytest.raises(ValueError, match=r"pending \(id=pending-id, state=ENABLING\)"):
+        canvas.schedule_all_controllers(f_pg.id, True)
 
 
 def test_schedule_all_controllers(fix_pg, fix_cont, caplog):

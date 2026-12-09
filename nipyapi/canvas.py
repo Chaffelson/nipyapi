@@ -395,8 +395,10 @@ def schedule_process_group(process_group_id, scheduled, greedy=True, identifier_
 
     Raises:
         TypeError: If process_group_id is not a string or ProcessGroupEntity.
-        ValueError: If process group not found, multiple matches found, or
-            scheduled is not a bool or valid state string.
+        ValueError: If process group not found, multiple matches found,
+            scheduled is not a bool or valid state string, or a stop's threads
+            do not halt within config.long_max_wait (the error names the
+            processors still running threads).
 
     """
     process_group = nipyapi.utils.resolve_entity(
@@ -421,20 +423,25 @@ def schedule_process_group(process_group_id, scheduled, greedy=True, identifier_
         return False
 
     result = schedule_components(pg_id=process_group_id, scheduled=target_state)
-    # If target scheduled state was successfully updated
-    if result:
-        # If we want to stop the process group
-        if target_state == "STOPPED":
-            # Test that the processor threads have halted
-            stop_test = nipyapi.utils.wait_to_complete(
-                _running_schedule_process_group, process_group_id
+    # If we stopped the process group, wait for its processor threads to halt
+    if result and target_state == "STOPPED":
+        try:
+            nipyapi.utils.wait_to_complete(
+                _running_schedule_process_group,
+                process_group_id,
+                nipyapi_max_wait=nipyapi.config.long_max_wait,
             )
-            if stop_test:
-                # Return True if we stopped the Process Group
-                return result
-            # Return False if we scheduled a stop, but it didn't stop
-            return False
-    # Return the True or False result if we were trying to start it
+        except ValueError as e:
+            busy = [
+                f"{p.component.name} (id={p.id})"
+                for p in list_all_processors(process_group_id)
+                if p.status.aggregate_snapshot.active_thread_count
+            ]
+            raise ValueError(
+                f"Process Group {process_group_id} did not stop within "
+                f"{nipyapi.config.long_max_wait}s; processors with active threads: "
+                f"{', '.join(busy) or 'none reported'}"
+            ) from e
     return result
 
 
@@ -448,7 +455,7 @@ def delete_process_group(
         process_group (ProcessGroupEntity or str): The target Process Group,
             as a ProcessGroupEntity object, process group ID, or name.
         force (bool): Stop, purge and clean the target Process Group before
-            deletion. Experimental.
+            deletion.
         refresh (bool): Whether to refresh the state first
         greedy (bool): For name lookup, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifier:
@@ -459,7 +466,9 @@ def delete_process_group(
 
     Raises:
         TypeError: If process_group is not a string or ProcessGroupEntity.
-        ValueError: If process group not found or multiple matches found.
+        ValueError: If process group not found or multiple matches found, or
+            NiFi refuses the delete. With force, the error names the processors
+            or controller services that did not stop or disable in time.
 
     """
     process_group = nipyapi.utils.resolve_entity(
@@ -496,9 +505,12 @@ def delete_process_group(
 
             # have to refresh revision after changes
             target = nipyapi.nifi.ProcessGroupsApi().get_process_group(pg_id)
-            return nipyapi.nifi.ProcessGroupsApi().remove_process_group(
-                id=target.id, version=target.revision.version, client_id=target.revision.client_id
-            )
+            with nipyapi.utils.rest_exceptions():
+                return nipyapi.nifi.ProcessGroupsApi().remove_process_group(
+                    id=target.id,
+                    version=target.revision.version,
+                    client_id=target.revision.client_id,
+                )
         raise ValueError(e.body) from e
 
 
@@ -2740,13 +2752,27 @@ def schedule_all_controllers(pg_id, scheduled, strict=False):
         )
 
     # Wait for all controllers to reach target state
-    state_complete = nipyapi.utils.wait_to_complete(
-        _all_controllers_in_state,
-        nipyapi_delay=nipyapi.config.short_retry_delay,
-        nipyapi_max_wait=nipyapi.config.long_max_wait,
-    )
-    if not state_complete:
-        raise ValueError(f"Timed out waiting for controllers to reach state {target_state}")
+    try:
+        nipyapi.utils.wait_to_complete(
+            _all_controllers_in_state,
+            nipyapi_delay=nipyapi.config.short_retry_delay,
+            nipyapi_max_wait=nipyapi.config.long_max_wait,
+        )
+    except ValueError as e:
+        eligible = [
+            c
+            for c in list_all_controllers(pg_id)
+            if target_state == "DISABLED" or c.component.validation_status == "VALID"
+        ]
+        pending = [
+            f"{c.component.name} (id={c.id}, state={c.component.state})"
+            for c in eligible
+            if c.component.state != target_state
+        ]
+        raise ValueError(
+            f"Timed out waiting for controllers to reach state {target_state}; "
+            f"not yet {target_state}: {', '.join(pending) or 'none reported'}"
+        ) from e
 
     # When enabling, NiFi silently skips INVALID controllers, so the bulk call
     # can succeed while leaving services disabled. Surface any that remain in a
