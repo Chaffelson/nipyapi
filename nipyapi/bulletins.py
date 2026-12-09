@@ -408,8 +408,9 @@ def clear_process_group_bulletins(pg_id, before=None, component_ids=None):
     try:
         return nipyapi.nifi.FlowApi().clear_bulletins1(body=request, id=pg_id)
     except nipyapi.nifi.rest.ApiException as e:
-        # NiFi returns 400 when the PG has no components to clear
-        if e.status == 400 and "Component IDs must be specified" in str(e.body):
+        # NiFi refuses when the PG has no components to clear; a single node and a
+        # cluster can report the same refusal with different 4xx statuses
+        if 400 <= e.status < 500 and "Component IDs must be specified" in str(e.body):
             return None
         raise
 

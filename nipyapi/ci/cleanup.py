@@ -231,7 +231,7 @@ def _unused_candidates(candidates):
     orphaned = nipyapi.parameters.list_orphaned_contexts()
     unused = {ctx.id for ctx in orphaned if ctx.id in candidates}
     # NiFi reports a context inherited by a bound context as bound, so only an orphaned
-    # context being kept can still inherit a candidate (deleting it would return 409).
+    # context being kept can still inherit a candidate (NiFi would refuse the delete).
     changed = True
     while changed:
         changed = False

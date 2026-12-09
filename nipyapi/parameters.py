@@ -880,7 +880,7 @@ def set_inherited_parameter_contexts(
 
     Raises:
         ValueError: Invalid mode, missing/ambiguous context, or failed update.
-        ApiException: NiFi rejects the update, including inheritance conflicts (409).
+        ApiException: NiFi rejects the update, including inheritance conflicts.
     """
     live = nipyapi.utils.resolve_entity(
         context,

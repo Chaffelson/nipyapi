@@ -81,10 +81,11 @@ The helpers preserve NiFi's diagnostics. Failed asynchronous operations raise
 calls noted above, REST failures propagate the original ``ApiException``,
 including its status, reason, headers, and response body. Fetch HTTP 500 errors
 also log a configuration/source-access/scope hint.
-Common statuses on writes and deletes: ``400`` usually means a stale revision
-(re-read and retry), ``409`` means the object's state blocks the change (for
-example a running component, queued FlowFiles, an enabled service or a context
-still in use), and ``404`` on a delete means the object is already gone.
+A refused write or delete, whether from a stale revision or because the object's
+state blocks it (a running component, queued FlowFiles, an enabled service or a
+context still in use), can return ``400`` or ``409`` depending on whether NiFi
+runs as a single node or a cluster, so the response message says which. ``404``
+on a delete means the object is already gone.
 The generated clients retain their existing response-body DEBUG logging.
 
 Context inheritance and aliases

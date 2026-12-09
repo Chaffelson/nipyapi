@@ -275,6 +275,17 @@ class TestClearBulletins:
 
         assert result is not None
 
+    @pytest.mark.parametrize("status", [400, 409])
+    def test_clear_process_group_bulletins_nothing_to_clear(self, error_processor, monkeypatch, status):
+        """NiFi's nothing-to-clear refusal returns None whichever 4xx status reports it."""
+        def refuse(*args, **kwargs):
+            exc = nifi.rest.ApiException(status=status, reason="refused")
+            exc.body = "Component IDs must be specified"
+            raise exc
+
+        monkeypatch.setattr(nifi.FlowApi, "clear_bulletins1", refuse)
+        assert bulletins.clear_process_group_bulletins(error_processor['pg'].id) is None
+
     def test_clear_all_bulletins(self, error_processor):
         """Test comprehensive bulletin clearing."""
         pg = error_processor['pg']
