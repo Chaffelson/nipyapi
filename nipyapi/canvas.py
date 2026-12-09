@@ -1697,7 +1697,9 @@ def purge_connection(con_id):
             request, deleted from the server once finished.
 
     Raises:
-        ValueError: Timeout or the drop request's failure_reason.
+        ValueError: Timeout or the drop request's failure_reason. On timeout the
+            unfinished request is left to finish on the server, because deleting
+            it would cancel the drop and leave FlowFiles queued.
 
     """
     api = nipyapi.nifi.FlowFileQueuesApi()
@@ -2053,7 +2055,9 @@ def purge_process_group(process_group, stop=False, greedy=True, identifier_type=
     Raises:
         TypeError: If process_group is not a string or ProcessGroupEntity.
         ValueError: If process group not found or multiple matches found,
-            or a drop request fails.
+            or a drop request fails or times out. On timeout the unfinished
+            request is left to finish on the server, because deleting it would
+            cancel the drop and leave FlowFiles queued.
 
     """
     process_group = nipyapi.utils.resolve_entity(

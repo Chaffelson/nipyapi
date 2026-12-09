@@ -42,8 +42,9 @@ once completion is observed, whether it succeeded or failed. A terminal request
 failure is raised with NiFi's diagnostic; if deletion also fails, that failure
 remains primary and a cleanup warning is logged. Deletion errors otherwise propagate.
 Timeouts, polling errors and interruptions do not delete an unfinished request:
-early deletion would cancel subsequent server-side steps. NiFi may continue the
-operation after the client stops waiting; interruption is not a rollback.
+deleting it would cancel the update partway, leaving the processors and services
+it stopped in that state. NiFi continues the operation after the client stops
+waiting and expires the finished request itself; interruption is not a rollback.
 
 Manage a provider's lifecycle with ``create_parameter_provider()``,
 ``ensure_parameter_provider()``, ``delete_parameter_provider()`` and

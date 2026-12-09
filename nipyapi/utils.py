@@ -509,9 +509,13 @@ def wait_for_request(  # pylint: disable=too-many-arguments,too-many-positional-
 ):
     """Wait for a submitted NiFi request and delete it only after completion.
 
-    An unfinished request is not deleted on timeout, polling error or interruption:
-    deleting it would cancel the operation. Individual verification result outcomes
-    are returned unchanged; only the request-level failure_reason raises an error.
+    An unfinished request is not deleted on timeout, polling error or interruption,
+    because deleting a NiFi request cancels the operation: a parameter context
+    update stops partway and leaves the components it stopped stopped, and a drop
+    stops with FlowFiles still queued. The operation instead runs to completion on
+    the server, and NiFi expires the finished request itself. Individual
+    verification result outcomes are returned unchanged; only the request-level
+    failure_reason raises an error.
 
     Args:
         get_request: Bound callback returning an entity with a request DTO whose
