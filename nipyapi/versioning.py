@@ -1397,20 +1397,15 @@ def revert_flow_ver(process_group, wait=False, greedy=True, identifier_type="aut
         if not wait:
             return revert_request
 
-        # Wait for revert to complete by monitoring version control state
-        # NiFi cleans up revert requests quickly, so we poll state instead
-        def _revert_complete():
-            vci = nipyapi.nifi.VersionsApi().get_version_information(process_group.id)
-            # Revert is complete when state is no longer LOCALLY_MODIFIED
-            # and not in a transitional state
-            state = vci.version_control_information.state
-            if state == "LOCALLY_MODIFIED":
-                return False  # Still reverting or not started
-            if state in ("UP_TO_DATE", "STALE", "SYNC_FAILURE"):
-                return True  # Revert completed (success or failure)
-            return False  # Unknown state, keep waiting
-
-        nipyapi.utils.wait_to_complete(_revert_complete)
+        # Wait for the revert request itself, not the version state: a group
+        # with no local changes reads UP_TO_DATE while the revert is still
+        # being applied.
+        request_id = revert_request.request.request_id
+        nipyapi.utils.wait_for_request(
+            lambda: nipyapi.nifi.VersionsApi().get_revert_request(request_id),
+            lambda: nipyapi.nifi.VersionsApi().delete_revert_request(request_id),
+            nipyapi_max_wait=nipyapi.config.long_max_wait,
+        )
 
         # Return the final version control state
         return nipyapi.nifi.VersionsApi().get_version_information(process_group.id)

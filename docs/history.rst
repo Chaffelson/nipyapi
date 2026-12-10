@@ -35,6 +35,7 @@ History
 
 **Bug Fixes**
 
+- **revert_flow_ver**: with ``wait=True`` it returned as soon as the version state was no longer locally modified. A group with no local changes reads ``UP_TO_DATE`` from the start, so it returned while NiFi was still applying the revert, and a version change made straight after failed with a stale revision. It now waits for the revert request to complete before checking the state.
 - **clear_process_group_bulletins**: NiFi's "nothing to clear" refusal was accepted only as ``400``; a cluster can report it with another 4xx status, which raised instead of returning ``None``. The docs no longer tie stale revisions and state conflicts to specific statuses.
 - **update_registry_client**: an update that did not resend the token stored NiFi's masked ``********`` as the token, so a working GitHub client then failed with ``401``. Direct callers were affected; ``ci.ensure_registry`` resends the token and was not.
 - **purge_connection**: the failure path raised ``AttributeError`` instead of ``ValueError``, and finished drop requests were left on the server.

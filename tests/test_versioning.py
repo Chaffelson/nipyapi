@@ -739,6 +739,23 @@ def test_revert_flow_ver_wait_false(fix_deployed_git_flow):
     nipyapi.utils.wait_to_complete(_revert_complete)
 
 
+def test_revert_flow_ver_wait_true_then_update_on_unmodified_flow(fix_deployed_git_flow):
+    """A version change straight after waiting for a no-op revert uses a current revision."""
+    pg = canvas.get_process_group(fix_deployed_git_flow.pg.id, 'id')
+    vci = versioning.get_version_info(pg)
+    assert 'LOCALLY_MODIFIED' not in vci.version_control_information.state
+    current_version = vci.version_control_information.version
+    v1_version = conftest.get_git_registry_version_v1()
+    target = v1_version \
+        if current_version == fix_deployed_git_flow.latest_version \
+        else fix_deployed_git_flow.latest_version
+
+    versioning.revert_flow_ver(pg, wait=True)
+    result = versioning.update_git_flow_ver(pg.id, target, identifier_type='id')
+
+    assert result.request.complete
+
+
 def test_revert_flow_ver_already_up_to_date(fix_deployed_git_flow):
     """Test revert on flow that's already clean (no local modifications)."""
     # Get fresh PG to avoid revision conflicts
