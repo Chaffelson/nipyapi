@@ -21,7 +21,7 @@ History
 
 **New Features**
 
-- **Parameter providers**: new ``create_parameter_provider``, ``ensure_parameter_provider``, ``delete_parameter_provider`` and ``verify_parameter_provider``. ``ensure_parameter_provider`` matches the name exactly and writes only on change. ``delete_parameter_provider`` defaults to an exact match, and with ``delete_contexts=True`` deletes the provider's contexts first, inheritors first, refusing while anything else uses one.
+- **Parameter providers**: new ``create_parameter_provider``, ``ensure_parameter_provider``, ``delete_parameter_provider`` and ``verify_parameter_provider``. ``ensure_parameter_provider`` matches the name exactly, writes only on change, and takes an ``allow_dynamic`` flag to set properties the provider type does not define. ``delete_parameter_provider`` defaults to an exact match, and with ``delete_contexts=True`` deletes the provider's contexts first, inheritors first, refusing while anything else uses one.
 - **set_inherited_parameter_contexts**: new ``append`` and ``remove`` modes. A context's own parameters take precedence, then inherited contexts in order.
 - **purge_process_group(bulk=True)**: drops FlowFiles from every connection in the group and its child groups with one request, returned as a one-item list.
 - **ensure_controller**: gets or creates a process-group controller service by exact name, writing only on change. Both controller ensures take a ``bundle`` to choose between installed versions of a type, and an ``allow_dynamic`` flag to set properties the type does not define.
@@ -35,6 +35,7 @@ History
 
 **Bug Fixes**
 
+- **get_parameter_ownership_map**: when a name was defined in a context and in a context it inherits, the map named the last inherited definition as the owner. It now names the definition NiFi resolves the value from: the context itself, then inherited contexts in order. Callers that write to the owning context could otherwise update a shared inherited context.
 - **revert_flow_ver**: with ``wait=True`` it returned as soon as the version state was no longer locally modified. A group with no local changes reads ``UP_TO_DATE`` from the start, so it returned while NiFi was still applying the revert, and a version change made straight after failed with a stale revision. It now waits for the revert request to complete before checking the state.
 - **clear_process_group_bulletins**: NiFi's "nothing to clear" refusal was accepted only as ``400``; a cluster can report it with another 4xx status, which raised instead of returning ``None``. The docs no longer tie stale revisions and state conflicts to specific statuses.
 - **update_registry_client**: an update that did not resend the token stored NiFi's masked ``********`` as the token, so a working GitHub client then failed with ``401``. Direct callers were affected; ``ci.ensure_registry`` resends the token and was not.

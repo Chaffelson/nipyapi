@@ -127,6 +127,17 @@ def test_ensure_parameter_provider_rejects_unknown_property(fix_param_provider):
         )
 
 
+def test_ensure_parameter_provider_allow_dynamic(fix_param_provider):
+    """An unknown property name raises unless allow_dynamic is set."""
+    name = conftest.test_param_provider_name + '_ensure'
+    with pytest.raises(ValueError):
+        parameters.ensure_parameter_provider(
+            name, conftest.test_param_provider_type, {'no-such-property': 'x'})
+    r = parameters.ensure_parameter_provider(
+        name, conftest.test_param_provider_type, {'no-such-property': 'x'}, allow_dynamic=True)
+    assert r.component.properties['no-such-property'] == 'x'
+
+
 def test_ensure_parameter_provider_writes_only_on_change(fix_param_provider):
     """An unchanged rerun makes no write."""
     existing = fix_param_provider.generate('_ensure')
@@ -1551,6 +1562,29 @@ def test_get_parameter_ownership_map_with_inheritance(fix_context):
         assert ownership["ChildOwned"]["context_id"] == child_ctx.id
         assert ownership["ChildOwned"]["context_name"] == child_ctx.component.name
 
+    finally:
+        parameters.delete_parameter_context(parent_ctx)
+
+
+def test_get_parameter_ownership_map_prefers_nearest_definition(fix_context):
+    """A name defined in a context and in an inherited one is owned by the context."""
+    name = "SharedName"
+    child_ctx = fix_context.generate(name=conftest.test_parameter_context_name + "_near_child")
+    parameters.upsert_parameter_to_context(
+        child_ctx, parameters.prepare_parameter(name=name, value="inherited")
+    )
+    parent_ctx = parameters.create_parameter_context(
+        name=conftest.test_parameter_context_name + "_near_parent",
+        inherited_contexts=[child_ctx],
+    )
+    parameters.upsert_parameter_to_context(
+        parent_ctx, parameters.prepare_parameter(name=name, value="own")
+    )
+
+    try:
+        ownership = parameters.get_parameter_ownership_map(parent_ctx.id)
+        assert ownership[name]["context_id"] == parent_ctx.id
+        assert ownership[name]["current_value"] == "own"
     finally:
         parameters.delete_parameter_context(parent_ctx)
 

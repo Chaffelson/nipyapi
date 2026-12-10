@@ -154,7 +154,9 @@ def create_parameter_provider(name, provider_type, properties=None, bundle=None)
         )
 
 
-def ensure_parameter_provider(name, provider_type, properties=None, bundle=None):
+def ensure_parameter_provider(
+    name, provider_type, properties=None, bundle=None, *, allow_dynamic=False
+):
     """Get or create a parameter provider by exact name, updating changed properties.
 
     The name must match exactly; several providers with that name raise. A
@@ -166,21 +168,25 @@ def ensure_parameter_provider(name, provider_type, properties=None, bundle=None)
     masked and they cannot be compared. A write sends all requested properties;
     properties not passed are never sent, so they keep their live values. An
     existing provider of another type raises and is left unchanged; the bundle of
-    an existing provider is not checked. Dynamic properties cannot be managed:
-    a key absent from the provider's descriptors raises.
+    an existing provider is not checked. A key absent from the provider's
+    descriptors raises unless allow_dynamic is set.
 
     Args:
         name (str): Exact provider name.
         provider_type (str): Full provider class name, used when creating.
         properties (dict): Optional property names and values.
         bundle (BundleDTO or dict): Optional bundle, used when creating.
+        allow_dynamic (bool): Allow property names the provider type does not
+            define, creating them as dynamic properties. Defaults to False, so an
+            unknown name raises.
 
     Returns:
         ParameterProviderEntity: The created, updated or unchanged provider.
 
     Raises:
         ValueError: Several providers have the name, an existing provider has another
-            type, a property name is unknown, or NiFi rejects the create.
+            type, a property name is unknown and allow_dynamic is False, or NiFi
+            rejects the create.
         ApiException: NiFi rejects the property update.
     """
     live = get_parameter_provider(name, greedy=False)
@@ -188,7 +194,9 @@ def ensure_parameter_provider(name, provider_type, properties=None, bundle=None)
         # Create bare, then set properties through the validating update, as
         # ensure_management_controller does, so a misspelt key raises on first run.
         live = create_parameter_provider(name, provider_type, bundle=bundle)
-        return update_parameter_provider(live, properties) if properties else live
+        if not properties:
+            return live
+        return update_parameter_provider(live, properties, allow_dynamic=allow_dynamic)
     if isinstance(live, list):
         raise ValueError(
             "Found {0} parameter providers named {1}; expected one".format(len(live), name)
@@ -200,7 +208,7 @@ def ensure_parameter_provider(name, provider_type, properties=None, bundle=None)
             )
         )
     if nipyapi.utils.needs_property_write(live.component, properties):
-        return update_parameter_provider(live, properties)
+        return update_parameter_provider(live, properties, allow_dynamic=allow_dynamic)
     return live
 
 
@@ -1449,7 +1457,9 @@ def get_parameter_ownership_map(context_id):
 
     Traverses the inheritance hierarchy and returns information about
     where each parameter is defined (its "owner"), including metadata
-    needed for safe updates.
+    needed for safe updates. When a name is defined in several contexts,
+    the owner is the one NiFi resolves the value from: the context itself,
+    then its inherited contexts in order.
 
     Args:
         context_id (str): The ID of the root parameter context
@@ -1471,6 +1481,8 @@ def get_parameter_ownership_map(context_id):
 
     def _traverse(h):
         for param in h["parameters"]:
+            if param["name"] in ownership_map:
+                continue
             ownership_map[param["name"]] = {
                 "context_id": h["id"],
                 "context_name": h["name"],
