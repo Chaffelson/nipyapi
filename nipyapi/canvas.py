@@ -501,7 +501,7 @@ def delete_process_group(
                 if pg_id in [con.destination_group_id, con.source_group_id]:
                     delete_connection(con)
             # Disable all Controller Services inside the PG
-            schedule_all_controllers(pg_id, scheduled=False)
+            schedule_all_controllers(pg_id, scheduled=False, include_ancestors=False)
 
             # have to refresh revision after changes
             target = nipyapi.nifi.ProcessGroupsApi().get_process_group(pg_id)
@@ -2692,62 +2692,58 @@ def schedule_controller(controller, scheduled, refresh=False, greedy=True, ident
     raise ValueError("Scheduling request timed out")
 
 
-def schedule_all_controllers(pg_id, scheduled, strict=False):
+def schedule_all_controllers(pg_id, scheduled, strict=False, include_ancestors=True):
     """
     Enable or Disable all Controller Services in a Process Group.
 
-    Uses NiFi's native bulk controller service activation API which handles
-    all descendant controller services automatically. Waits for all controllers
-    to reach the target state before returning.
+    Uses NiFi's bulk controller service activation, which changes the services
+    in the Process Group and its descendants, then waits for them to reach the
+    target state.
 
     Note:
-        When enabling, NiFi silently skips INVALID controllers (those with
-        validation errors) since they cannot be enabled, so the bulk operation
-        can report success while leaving some services disabled. This function
-        waits only for VALID controllers to reach ENABLED state, then checks for
-        any controllers left in a non-ENABLED state: by default it logs a
-        warning naming them; with strict=True it raises instead. When disabling,
-        all controllers are included since any controller can be disabled.
+        NiFi skips INVALID services when enabling, as they cannot be enabled,
+        and still reports success. An enable therefore waits only for VALID
+        services, then reports any service left non-ENABLED: by default as a
+        logged warning naming them, or with strict=True as a ValueError. A
+        disable waits for every service.
 
     Args:
         pg_id (str): The UUID of the Process Group
         scheduled (bool or str): True/False for ENABLED/DISABLED, or one of
             "ENABLED", "DISABLED".
-        strict (bool): When enabling, if True raise a ValueError if any
-            controller service is left in a non-ENABLED state (for example
-            because it is INVALID). When False (default) such controllers are
-            reported via a logged warning and the operation returns normally.
-            Has no effect when disabling.
+        strict (bool): When enabling, raise a ValueError if any service is left
+            non-ENABLED instead of logging a warning. Has no effect when
+            disabling.
+        include_ancestors (bool): Whether the wait and the strict check also
+            cover services inherited from ancestor Process Groups. The request
+            does not change those, so with True (default) an ancestor service
+            not already in the target state makes the wait time out. Pass False
+            to consider only the services the request changes.
 
     Returns:
         ActivateControllerServicesEntity: The result of the operation
 
     Raises:
-        ValueError: If scheduled is not a bool or valid state string, or if
-            strict is True and one or more controllers were left non-ENABLED
-            after an enable operation.
+        ValueError: If scheduled is not a bool or valid state string, if the
+            wait times out (naming the services not yet in the target state),
+            or if strict is True and a service was left non-ENABLED after an
+            enable.
 
     """
     assert isinstance(pg_id, str)
+    assert isinstance(include_ancestors, bool)
 
-    # Normalize scheduled to a state string
     target_state = nipyapi.utils.resolve_schedule_state(
         scheduled, "ENABLED", "DISABLED", ("ENABLED", "DISABLED")
     )
 
-    def _all_controllers_in_state():
-        controllers = list_all_controllers(pg_id)
-        if not controllers:
-            return True  # No controllers to wait for
-        # When enabling, only wait for VALID controllers (server skips INVALID ones)
-        # When disabling, all controllers can be disabled regardless of validation
-        if target_state == "ENABLED":
-            eligible = [c for c in controllers if c.component.validation_status == "VALID"]
-        else:
-            eligible = controllers
-        if not eligible:
-            return True  # No eligible controllers to wait for
-        return all(c.component.state == target_state for c in eligible)
+    def _pending():
+        return [
+            c
+            for c in list_all_controllers(pg_id, include_ancestors=include_ancestors)
+            if c.component.state != target_state
+            and (target_state == "DISABLED" or c.component.validation_status == "VALID")
+        ]
 
     with nipyapi.utils.rest_exceptions():
         result = nipyapi.nifi.FlowApi().activate_controller_services(
@@ -2755,34 +2751,27 @@ def schedule_all_controllers(pg_id, scheduled, strict=False):
             body=nipyapi.nifi.ActivateControllerServicesEntity(id=pg_id, state=target_state),
         )
 
-    # Wait for all controllers to reach target state
     try:
         nipyapi.utils.wait_to_complete(
-            _all_controllers_in_state,
+            lambda: not _pending(),
             nipyapi_delay=nipyapi.config.short_retry_delay,
             nipyapi_max_wait=nipyapi.config.long_max_wait,
         )
     except ValueError as e:
-        eligible = [
-            c
-            for c in list_all_controllers(pg_id)
-            if target_state == "DISABLED" or c.component.validation_status == "VALID"
-        ]
-        pending = [
-            f"{c.component.name} (id={c.id}, state={c.component.state})"
-            for c in eligible
-            if c.component.state != target_state
-        ]
+        pending = ", ".join(
+            f"{c.component.name} (id={c.id}, state={c.component.state})" for c in _pending()
+        )
         raise ValueError(
             f"Timed out waiting for controllers to reach state {target_state}; "
-            f"not yet {target_state}: {', '.join(pending) or 'none reported'}"
+            f"not yet {target_state}: {pending or 'none reported'}"
         ) from e
 
-    # When enabling, NiFi silently skips INVALID controllers, so the bulk call
-    # can succeed while leaving services disabled. Surface any that remain in a
-    # non-ENABLED state rather than returning success silently.
     if target_state == "ENABLED":
-        not_enabled = [c for c in list_all_controllers(pg_id) if c.component.state != "ENABLED"]
+        not_enabled = [
+            c
+            for c in list_all_controllers(pg_id, include_ancestors=include_ancestors)
+            if c.component.state != "ENABLED"
+        ]
         if not_enabled:
             detail = ", ".join(
                 f"{c.component.name} (id={c.id}, "

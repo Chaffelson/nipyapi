@@ -1295,6 +1295,54 @@ def test_schedule_all_controllers_timeout_names_pending(fix_pg, monkeypatch):
         canvas.schedule_all_controllers(f_pg.id, True)
 
 
+def _nested_groups_with_enabled_services(fix_pg, fix_cont):
+    outer = fix_pg.generate(suffix='_outer')
+    inner = fix_pg.generate(parent_pg=outer, suffix='_inner')
+    ancestor_cs = fix_cont(parent_pg=outer)
+    own_cs = fix_cont(parent_pg=inner)
+    canvas.schedule_controller(ancestor_cs, True, refresh=True)
+    canvas.schedule_controller(own_cs, True, refresh=True)
+    return inner, ancestor_cs, own_cs
+
+
+def test_schedule_all_controllers_waits_on_ancestors_by_default(fix_pg, fix_cont, monkeypatch):
+    """By default an enabled ancestor service keeps a disable wait from completing."""
+    inner, ancestor_cs, _own_cs = _nested_groups_with_enabled_services(fix_pg, fix_cont)
+    try:
+        monkeypatch.setattr(config, 'long_max_wait', 5)
+        with pytest.raises(ValueError, match=ancestor_cs.id):
+            canvas.schedule_all_controllers(inner.id, False)
+    finally:
+        monkeypatch.undo()
+        canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
+def test_schedule_all_controllers_include_ancestors_false(fix_pg, fix_cont):
+    """With include_ancestors=False only the group's own and descendant services count."""
+    inner, ancestor_cs, own_cs = _nested_groups_with_enabled_services(fix_pg, fix_cont)
+    try:
+        result = canvas.schedule_all_controllers(inner.id, False, include_ancestors=False)
+
+        assert result.state == 'DISABLED'
+        assert canvas.get_controller(own_cs.id, 'id').component.state == 'DISABLED'
+        assert canvas.get_controller(ancestor_cs.id, 'id').component.state == 'ENABLED'
+    finally:
+        canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
+def test_delete_process_group_force_ignores_ancestor_services(fix_pg, fix_cont):
+    """A forced delete disables the group's own services, not an enabled ancestor's."""
+    inner, ancestor_cs, _own_cs = _nested_groups_with_enabled_services(fix_pg, fix_cont)
+    try:
+        # the enabled service inside the group makes NiFi refuse the plain delete
+        canvas.delete_process_group(inner, force=True)
+
+        assert canvas.get_process_group(inner.id, 'id') is None
+        assert canvas.get_controller(ancestor_cs.id, 'id').component.state == 'ENABLED'
+    finally:
+        canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
 def test_schedule_all_controllers(fix_pg, fix_cont, caplog):
     f_pg = fix_pg.generate()
     f_c1 = fix_cont(parent_pg=f_pg)
