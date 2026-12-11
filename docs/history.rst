@@ -33,6 +33,7 @@ History
 - **utils.needs_property_write**: reports whether writing the requested properties would change a component; a requested sensitive property always counts.
 - **utils.wait_for_request**: new ``request_attr`` and ``complete_attr`` arguments name the request and completion fields.
 - **ci.list_flows**: each process group now reports ``registry_id``, ``bucket_id``, ``flow_id``, ``running_count`` and ``stopped_count``.
+- **profiles.switch**: accepts a dict of profile keys in place of a profile name, for example ``{"nifi_url": url, "nifi_bearer_token": token}``, so a process can connect to several instances in turn without a profiles file or environment variables. The dict is used as given: environment variables and the NiFi CLI properties file are not applied, and URLs are not changed apart from a trailing slash. An unknown key raises ``ValueError``. The dict is not logged, and ``switch`` returns ``None`` as the profile name.
 - **ci.get_status**: new ``include_components`` argument (env ``NIFI_INCLUDE_COMPONENTS``) adds ``processors`` and ``controllers``, one dict per component with ``id``, ``name``, ``type``, ``status`` (processor run status or service state), ``validation_status`` and ``validation_errors``. They are the components behind the counts, so callers can filter for the ones they need.
 
 **Bug Fixes**
