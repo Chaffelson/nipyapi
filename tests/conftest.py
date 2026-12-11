@@ -1,6 +1,7 @@
 """Configuration fixtures for pytest for `nipyapi` package."""
 
 import functools
+import io
 import logging
 import os
 import tempfile
@@ -60,6 +61,25 @@ test_ver_export_filename = test_basename + "_ver_flow_export"
 test_parameter_context_name = test_basename + "_parameter_context"
 test_ssl_controller_name = test_basename + "_ssl_controller"
 test_git_registry_client_name = test_basename + "_git_reg_client"
+test_github_registry_client_type = "org.apache.nifi.github.GitHubFlowRegistryClient"
+test_registry_client_uri = 'http://localhost:18080'
+test_another_registry_client_uri = 'http://localhost:18081'
+test_github_registry_client_properties = {
+    'GitHub API URL': 'https://api.github.com/',
+    'Repository Owner': 'test-owner',
+    'Repository Name': 'test-repo',
+    'Authentication Type': 'NONE',
+    'Default Branch': 'main',
+}
+test_param_provider_name = test_basename + "_param_provider"
+test_param_provider_type = "org.apache.nifi.parameter.EnvironmentVariableParameterProvider"
+test_controller_name = test_basename + "_cs"
+test_mgmt_controller_name = test_basename + "_mgmt"
+test_nars_dir = os.path.join(os.path.dirname(__file__), 'resources', 'test_nars')
+test_multi_version_service_type = 'nipyapi.test.MultiVersionTestService'
+test_multi_version_service_versions = ('1.0.0', '1.0.1')
+test_multi_version_service_property = 'Greeting'
+test_nar_group = 'nipyapi.test'
 
 test_user_name = test_basename + '_user'
 test_user_group_name = test_basename + '_user_group'
@@ -391,7 +411,7 @@ def remove_test_parameter_providers():
     handle = nipyapi.nifi.ParameterProvidersApi()
     providers = nipyapi.nifi.FlowApi().get_parameter_providers().parameter_providers
     for provider in providers:
-        if provider.component.name.startswith(test_basename + '_param_provider'):
+        if provider.component.name.startswith(test_param_provider_name):
             live = handle.get_parameter_provider(provider.id)
             handle.remove_parameter_provider(live.id, version=live.revision.version)
     return None
@@ -400,13 +420,10 @@ def remove_test_parameter_providers():
 @pytest.fixture(name='fix_param_provider')
 def fixture_parameter_provider(request):
     """Create providers restricted to the harmless HOME environment variable."""
+    FixtureAppliedProvider = namedtuple('FixtureAppliedProvider', ('provider', 'context'))
+
     class Dummy:
         def generate(self, suffix='', properties=None):
-            provider_type = next(
-                item for item in nipyapi.nifi.FlowApi()
-                .get_parameter_provider_types().parameter_provider_types
-                if item.type == 'org.apache.nifi.parameter.EnvironmentVariableParameterProvider'
-            )
             configuration = {
                 'parameter-group-name': test_parameter_context_name + '_provider' + suffix,
                 'environment-variable-inclusion-strategy': 'comma-separated',
@@ -414,17 +431,19 @@ def fixture_parameter_provider(request):
             }
             if properties:
                 configuration.update(properties)
-            return nipyapi.nifi.ControllerApi().create_parameter_provider(
-                nipyapi.nifi.ParameterProviderEntity(
-                    revision=nipyapi.nifi.RevisionDTO(version=0),
-                    component=nipyapi.nifi.ParameterProviderDTO(
-                        name=test_basename + '_param_provider' + suffix,
-                        type=provider_type.type,
-                        bundle=provider_type.bundle,
-                        properties=configuration,
-                    ),
-                )
+            return nipyapi.parameters.create_parameter_provider(
+                test_param_provider_name + suffix,
+                test_param_provider_type,
+                configuration,
             )
+
+        def generate_applied(self, suffix=''):
+            """Create a provider, fetch and apply it, and return it with its context."""
+            provider = self.generate(suffix)
+            nipyapi.parameters.fetch_and_apply_parameter_provider(provider)
+            context = nipyapi.parameters.get_parameter_context(
+                provider.component.properties['parameter-group-name'], greedy=False)
+            return FixtureAppliedProvider(provider=provider, context=context)
 
     def cleanup():
         remove_test_parameter_contexts()
@@ -545,6 +564,23 @@ def fixture_proc(request):
     return Dummy()
 
 
+@pytest.fixture(name='fix_queued_connection')
+def fixture_queued_connection(request, fix_proc):
+    """Connections holding a queued FlowFile, from a source run once."""
+    class Dummy:
+        def generate(self, parent_pg=None):
+            source = fix_proc.generate(parent_pg=parent_pg)
+            target = fix_proc.generate(parent_pg=parent_pg, suffix='_dest')
+            conn = nipyapi.canvas.create_connection(source, target, ['success'], test_basename)
+            nipyapi.canvas.schedule_processor(source, 'RUN_ONCE')
+            # RUN_ONCE returns before the FlowFile is queued
+            nipyapi.utils.wait_to_complete(lambda: bool(nipyapi.canvas.list_flowfiles(conn)))
+            return conn
+
+    request.addfinalizer(remove_test_connections)
+    return Dummy()
+
+
 @pytest.fixture(name='fix_port')
 def fixture_port(request):
     class Dummy:
@@ -578,6 +614,20 @@ def fixture_context(request):
 
     request.addfinalizer(remove_test_parameter_contexts)
     return Dummy()
+
+
+@pytest.fixture(name='fix_inheritance_targets')
+def fixture_inheritance_targets(fix_context):
+    """A target context inheriting first then second, and an uninherited third."""
+    FixtureInheritanceTargets = namedtuple(
+        'FixtureInheritanceTargets', ('target', 'first', 'second', 'third')
+    )
+    target, first, second, third = (
+        fix_context.generate(test_parameter_context_name + suffix)
+        for suffix in ('_target', '_first', '_second', '_third')
+    )
+    nipyapi.parameters.set_inherited_parameter_contexts(target, [first, second], mode='replace')
+    return FixtureInheritanceTargets(target=target, first=first, second=second, third=third)
 
 
 @pytest.fixture(name='fix_inherited_context_hierarchy', scope='function')
@@ -893,6 +943,28 @@ def get_git_registry_version_v1():
 
 
 
+@pytest.fixture(name='fix_reg_client')
+def fixture_registry_client(request):
+    """Create registry clients without credentials; a GitHub client by default.
+
+    Pass uri with reg_type=None for a NiFi Registry client.
+    """
+    class Dummy:
+        def generate(self, suffix='', reg_type=test_github_registry_client_type, uri=None):
+            properties = None
+            if reg_type == test_github_registry_client_type:
+                properties = dict(test_github_registry_client_properties)
+            return nipyapi.versioning.create_registry_client(
+                name=test_registry_client_name + suffix,
+                uri=uri,
+                reg_type=reg_type,
+                properties=properties,
+            )
+
+    request.addfinalizer(remove_test_registry_client)
+    return Dummy()
+
+
 @pytest.fixture(name='fix_git_reg_client', scope='function')
 def fixture_git_registry_client(request):
     """Create a GitHub registry client for testing with real credentials.
@@ -904,10 +976,9 @@ def fixture_git_registry_client(request):
     if not token:
         pytest.skip("GH_REGISTRY_TOKEN not set - skipping git registry tests")
 
-    class Dummy:
-        def __init__(self):
-            self._client = None
+    created = []
 
+    class Dummy:
         def generate(self, suffix=''):
             # Clean up any existing client with same name
             client_name = test_git_registry_client_name + suffix
@@ -917,9 +988,9 @@ def fixture_git_registry_client(request):
                     nipyapi.versioning.delete_registry_client(client)
 
             # Create client pointing to nipyapi-actions test flows
-            self._client = nipyapi.versioning.create_registry_client(
+            client = nipyapi.versioning.create_registry_client(
                 name=client_name,
-                reg_type='org.apache.nifi.github.GitHubFlowRegistryClient',
+                reg_type=test_github_registry_client_type,
                 description='Test client for git registry functions',
                 properties={
                     'GitHub API URL': 'https://api.github.com/',
@@ -931,9 +1002,21 @@ def fixture_git_registry_client(request):
                     'Default Branch': 'main'
                 }
             )
-            return self._client
+            created.append(client)
+            return client
 
-    request.addfinalizer(remove_test_git_registry_clients)
+    def cleanup():
+        # Only this test's clients: the shared deployed-flow fixture's client,
+        # with the same name prefix, is still tracked by a process group.
+        if SKIP_TEARDOWN:
+            return
+        for client in created:
+            try:
+                nipyapi.versioning.delete_registry_client(client)
+            except Exception:
+                pass  # Client may already be deleted
+
+    request.addfinalizer(cleanup)
     return Dummy()
 
 
@@ -1170,7 +1253,7 @@ def create_test_nar(version="0.0.1", processor_name="NipyapiTestProcessor", vali
         Created-By: nipyapi-test
         Build-Timestamp: 2025-01-01T00:00:00Z
         Nar-Id: {module_name}-nar
-        Nar-Group: nipyapi.test
+        Nar-Group: {test_nar_group}
         Nar-Version: {nar_version}
     """)
 
@@ -1217,6 +1300,17 @@ class {processor_name}(FlowFileTransform):
 
     log.debug("Created test NAR: %s (version=%s)", nar_path, nar_version)
     return nar_path
+
+
+def create_manifest_nar(manifest):
+    """Return the bytes of a NAR containing only the given manifest text.
+
+    For tests of manifest parsing; the result cannot be installed.
+    """
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", manifest)
+    return buf.getvalue()
 
 
 def _test_name_to_processor_name(test_name):
@@ -1353,6 +1447,57 @@ def fixture_multi_version_nars(request):
         proc_type_name=details_v1.processor_types[0].type,
         v1_bundle=details_v1.processor_types[0].bundle.version,
         v2_bundle=details_v2.processor_types[0].bundle.version,
+    )
+
+
+@pytest.fixture(name='fix_multi_version_service', scope='module')
+def fixture_multi_version_service(request):
+    """Module-scoped fixture installing one controller service type at two versions.
+
+    The Java counterpart of fix_multi_version_nars: Python NARs can only provide
+    processors, so this uploads the committed NARs in tests/resources/test_nars.
+    Teardown removes every service of the type, in process groups or at
+    controller level, then both NARs.
+    """
+    FixtureMultiVersionService = namedtuple(
+        'FixtureMultiVersionService', ('type_name', 'v1_bundle', 'v2_bundle', 'v1_type', 'property_name')
+    )
+    nars = [
+        nipyapi.extensions.upload_nar(
+            os.path.join(test_nars_dir, f'nipyapi-test-service-nar-{version}.nar'))
+        for version in test_multi_version_service_versions
+    ]
+
+    def cleanup():
+        if SKIP_TEARDOWN:
+            return
+        services = (nipyapi.canvas.list_all_controllers()
+                    + nipyapi.canvas.list_all_management_controllers())
+        for cont in services:
+            if cont.component.type == test_multi_version_service_type:
+                try:
+                    nipyapi.canvas.delete_controller(cont, force=True)
+                except Exception:
+                    pass
+        for nar in nars:
+            try:
+                if nipyapi.extensions.get_nar(nar.identifier):
+                    nipyapi.extensions.delete_nar(nar.identifier, force=True)
+            except Exception:
+                pass
+
+    request.addfinalizer(cleanup)
+    types = {
+        t.bundle.version: t
+        for t in nipyapi.canvas.get_controller_type(test_multi_version_service_type, greedy=False)
+    }
+    v1, v2 = test_multi_version_service_versions
+    return FixtureMultiVersionService(
+        type_name=test_multi_version_service_type,
+        v1_bundle=types[v1].bundle,
+        v2_bundle=types[v2].bundle,
+        v1_type=types[v1],
+        property_name=test_multi_version_service_property,
     )
 
 

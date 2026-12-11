@@ -2,6 +2,55 @@
 History
 =======
 
+1.10.0 (unreleased)
+-------------------
+
+| Parameter provider lifecycle helpers, bulk purge, idempotent controller and registry client helpers, NAR coordinate checks
+
+**Behaviour Changes**
+
+- **purge_connection**: now returns the completed ``DropRequestDTO`` instead of ``True``, deletes its finished drop request, and waits up to ``config.long_max_wait`` instead of ``config.short_max_wait``. ``delete_connection(purge=True)``, ``delete_process_group(force=True)`` and ``ci.purge_flowfiles`` call it, so they inherit the longer wait, the deleted drop request and ``ValueError`` on a failed drop. The output of ``ci.purge_flowfiles`` is unchanged.
+- **purge_process_group**: now returns a list of completed ``DropRequestDTO``, one per connection, instead of ``[{connection_id: 'True'}]``. Each request's ``uri`` names its connection.
+- **ensure_management_controller**: an unchanged service is no longer disabled and re-enabled, and an enabled one is not re-enabled. A requested sensitive property still counts as a change, because it reads back masked, so a call that passes one still rewrites the service. An existing service of another type now raises ``ValueError``; previously the properties were applied to it. Several installed versions of the type with no ``bundle`` now raise ``ValueError``; previously they raised ``AssertionError``.
+- **Controller service waits**: ``delete_controller``, ``schedule_controller`` and ``schedule_all_controllers`` now wait up to ``config.long_max_wait`` instead of a fixed 15 or 30 seconds.
+- **schedule_process_group**: a stop now waits up to ``config.long_max_wait`` instead of ``config.short_max_wait`` for processor threads to halt, so ``delete_process_group(force=True)`` and ``purge_process_group(stop=True)`` no longer fail when a processor is mid-task for a few seconds. A timeout names the processors still running threads.
+- **schedule_all_controllers**: a state wait that times out now names the controller services not yet in the target state.
+- **schedule_all_controllers**: new ``include_ancestors`` keyword, default ``True`` (unchanged behaviour). NiFi's bulk request changes only the services in the Process Group and its descendants; pass ``False`` so the wait and the strict check consider only those, rather than also waiting on services inherited from ancestor groups.
+- **delete_process_group(force=True)**: a refusal after the force steps raises ``ValueError`` with NiFi's message, as the first attempt does, instead of ``ApiException``. ``force`` is no longer marked experimental.
+- **update_registry_client**: sends only the requested properties. Previously it sent every property it read back. See Bug Fixes.
+- **ensure_registry_client**: matches the name exactly; previously a partial match was accepted and the first match used. Several clients with the name, or an existing client of another type, now raise ``ValueError`` and nothing is changed. ``reg_type`` defaults to NiFi Registry, so ensuring an existing Git client now needs ``reg_type``; ``ci.ensure_registry`` always passes it. REST errors during the lookup now raise; previously they were swallowed and a create was attempted.
+
+**New Features**
+
+- **Parameter providers**: new ``create_parameter_provider``, ``ensure_parameter_provider``, ``delete_parameter_provider`` and ``verify_parameter_provider``. ``ensure_parameter_provider`` matches the name exactly, writes only on change, and takes an ``allow_dynamic`` flag to set properties the provider type does not define. ``delete_parameter_provider`` defaults to an exact match, and with ``delete_contexts=True`` deletes the provider's contexts first, inheritors first, refusing while anything else uses one.
+- **set_inherited_parameter_contexts**: new ``append`` and ``remove`` modes. A context's own parameters take precedence, then inherited contexts in order.
+- **purge_process_group(bulk=True)**: drops FlowFiles from every connection in the group and its child groups with one request, returned as a one-item list.
+- **ensure_controller**: gets or creates a process-group controller service by exact name, writing only on change. Both controller ensures take a ``bundle`` to choose between installed versions of a type, and an ``allow_dynamic`` flag to set properties the type does not define.
+- **deploy_git_registry_flow**: new ``name`` argument names the deployed process group.
+- **verify_registry_client**: runs NiFi's verification for a flow registry client and returns the step results.
+- **extensions.read_nar_coordinate**: reads a NAR's Maven coordinate from its manifest. ``upload_nar`` has a new ``skip_existing`` argument that returns an installed NAR with the same coordinate and SHA-256 digest instead of re-uploading it.
+- **utils.wait_for_validation**: waits until a component's ``validation_status`` is no longer ``VALIDATING``.
+- **utils.needs_property_write**: reports whether writing the requested properties would change a component; a requested sensitive property always counts.
+- **utils.wait_for_request**: new ``request_attr`` and ``complete_attr`` arguments name the request and completion fields.
+- **ci.list_flows**: each process group now reports ``registry_id``, ``bucket_id``, ``flow_id``, ``running_count`` and ``stopped_count``.
+- **profiles.switch**: accepts a dict of profile keys in place of a profile name, for example ``{"nifi_url": url, "nifi_bearer_token": token}``, so a process can connect to several instances in turn without a profiles file or environment variables. The dict is used as given: environment variables and the NiFi CLI properties file are not applied, and URLs are not changed apart from a trailing slash. An unknown key raises ``ValueError``. The dict is not logged, and ``switch`` returns ``None`` as the profile name.
+- **ci.get_status**: new ``include_components`` argument (env ``NIFI_INCLUDE_COMPONENTS``) adds ``processors`` and ``controllers``, one dict per component with ``id``, ``name``, ``type``, ``status`` (processor run status or service state), ``validation_status`` and ``validation_errors``. They are the components behind the counts, so callers can filter for the ones they need.
+
+**Bug Fixes**
+
+- **delete_process_group(force=True)**: after stopping the group, the force path disabled its services by waiting on every service the group can see, including those inherited from ancestor groups, which the request does not change. An enabled ancestor service, such as a shared root service, made the delete time out before NiFi was asked again. It now waits only on the group's own and descendant services.
+- **ci.start_flow, ci.stop_flow(disable_controllers=True), ci.cleanup**: the same wait on ancestor services. A disabled ancestor service made ``start_flow`` time out, an enabled one made ``stop_flow`` time out, and ``cleanup`` waited the full timeout and logged a warning before deleting. They now wait only on the group's own and descendant services.
+- **ci.get_status**: the controller counts included services inherited from ancestor groups, so a flow counted its parent's services as its own. It now counts the group's own and descendant services, as ``ci.verify_config`` does.
+- **clear_all_bulletins**: clearing a group's bulletins also cleared the bulletins of services in its ancestor groups. It now clears only the group's own and descendant services.
+- **get_bulletin_board docstring**: the warning level is ``WARNING``, not ``WARN``.
+- **get_parameter_ownership_map**: when a name was defined in a context and in a context it inherits, the map named the last inherited definition as the owner. It now names the definition NiFi resolves the value from: the context itself, then inherited contexts in order. Callers that write to the owning context could otherwise update a shared inherited context.
+- **revert_flow_ver**: with ``wait=True`` it returned as soon as the version state was no longer locally modified. A group with no local changes reads ``UP_TO_DATE`` from the start, so it returned while NiFi was still applying the revert, and a version change made straight after failed with a stale revision. It now waits for the revert request to complete before checking the state.
+- **clear_process_group_bulletins**: NiFi's "nothing to clear" refusal was accepted only as ``400``; a cluster can report it with another 4xx status, which raised instead of returning ``None``. The docs no longer tie stale revisions and state conflicts to specific statuses.
+- **update_registry_client**: an update that did not resend the token stored NiFi's masked ``********`` as the token, so a working GitHub client then failed with ``401``. Direct callers were affected; ``ci.ensure_registry`` resends the token and was not.
+- **purge_connection**: the failure path raised ``AttributeError`` instead of ``ValueError``, and finished drop requests were left on the server.
+- **ensure_registry_client**: the partial name match could update a differently named client such as ``prod_old``, or delete it when a NiFi Registry URI differed.
+- **verify_controller / verify_processor docstrings**: verification runs the type's own steps after property validation, and some of them connect to external systems. The docstrings said it never did.
+
 1.9.0 (2026-12-04)
 -------------------
 

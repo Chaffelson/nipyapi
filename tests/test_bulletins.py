@@ -275,6 +275,17 @@ class TestClearBulletins:
 
         assert result is not None
 
+    @pytest.mark.parametrize("status", [400, 409])
+    def test_clear_process_group_bulletins_nothing_to_clear(self, error_processor, monkeypatch, status):
+        """NiFi's nothing-to-clear refusal returns None whichever 4xx status reports it."""
+        def refuse(*args, **kwargs):
+            exc = nifi.rest.ApiException(status=status, reason="refused")
+            exc.body = "Component IDs must be specified"
+            raise exc
+
+        monkeypatch.setattr(nifi.FlowApi, "clear_bulletins1", refuse)
+        assert bulletins.clear_process_group_bulletins(error_processor['pg'].id) is None
+
     def test_clear_all_bulletins(self, error_processor):
         """Test comprehensive bulletin clearing."""
         pg = error_processor['pg']
@@ -283,6 +294,24 @@ class TestClearBulletins:
 
         assert isinstance(result, int)
         assert result >= 0
+
+    def test_clear_all_bulletins_ancestor_services_untouched(self, fix_pg, fix_cont, monkeypatch):
+        """Clearing a group's bulletins clears its own services', not an ancestor's."""
+        outer = fix_pg.generate(suffix='_outer')
+        inner = fix_pg.generate(parent_pg=outer, suffix='_inner')
+        ancestor_cs = fix_cont(parent_pg=outer)
+        own_cs = fix_cont(parent_pg=inner)
+        cleared = []
+
+        def record(cs_id, before=None):
+            cleared.append(cs_id)
+            return nifi.ClearBulletinsResultEntity(bulletins_cleared=0)
+
+        monkeypatch.setattr(bulletins, "clear_controller_service_bulletins", record)
+        bulletins.clear_all_bulletins(pg_id=inner.id)
+
+        assert own_cs.id in cleared
+        assert ancestor_cs.id not in cleared
 
     def test_clear_all_bulletins_root(self):
         """Test clearing all bulletins from root PG."""

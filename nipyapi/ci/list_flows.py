@@ -12,7 +12,7 @@ import nipyapi
 log = logging.getLogger(__name__)
 
 
-def list_flows(  # pylint: disable=too-many-locals
+def list_flows(  # pylint: disable=too-many-locals,too-many-statements
     process_group_id: Optional[str] = None,
     descendants: Optional[bool] = None,
 ) -> dict:
@@ -47,6 +47,8 @@ def list_flows(  # pylint: disable=too-many-locals
         - state: Version state (UP_TO_DATE, STALE, LOCALLY_MODIFIED, etc.)
         - modified: Whether local changes exist
         - flow_name, bucket_name: Registry flow info
+        - registry_id, bucket_id, flow_id: Registry identifiers (empty if not versioned)
+        - running_count, stopped_count: Component run counts
 
     Example::
 
@@ -111,6 +113,11 @@ def list_flows(  # pylint: disable=too-many-locals
             "modified": "false",
             "flow_name": "",
             "bucket_name": "",
+            "registry_id": "",
+            "bucket_id": "",
+            "flow_id": "",
+            "running_count": str(pg.running_count or 0),
+            "stopped_count": str(pg.stopped_count or 0),
         }
 
         # Check version control info
@@ -123,6 +130,9 @@ def list_flows(  # pylint: disable=too-many-locals
                 entry["state"] = vci.state or ""
                 entry["flow_name"] = vci.flow_name or ""
                 entry["bucket_name"] = vci.bucket_name or ""
+                entry["registry_id"] = vci.registry_id or ""
+                entry["bucket_id"] = vci.bucket_id or ""
+                entry["flow_id"] = vci.flow_id or ""
 
                 # Check if modified or stale
                 if vci.state in ("LOCALLY_MODIFIED", "LOCALLY_MODIFIED_AND_STALE"):

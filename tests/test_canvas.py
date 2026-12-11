@@ -221,6 +221,21 @@ def test_schedule_process_group(fix_proc, fix_pg):
         )
 
 
+def test_schedule_process_group_stop_timeout(fix_pg, fix_proc, monkeypatch):
+    """A stop whose threads do not halt in time names the busy processors."""
+    f_pg = fix_pg.generate()
+    proc = fix_proc.generate(parent_pg=f_pg, kind='ExecuteProcess')
+    canvas.update_processor(proc, nifi.ProcessorConfigDTO(
+        properties={'Command': 'sleep', 'Command Arguments': '5'}))
+    canvas.schedule_process_group(f_pg.id, True)
+    utils.wait_to_complete(
+        lambda: canvas.get_processor(proc.id, 'id').status.aggregate_snapshot.active_thread_count,
+        nipyapi_max_wait=10)
+    monkeypatch.setattr(config, 'long_max_wait', 0)
+    with pytest.raises(ValueError, match=f"active threads: {proc.component.name} \\(id={proc.id}\\)"):
+        canvas.schedule_process_group(f_pg.id, False)
+
+
 def test_update_process_group(fix_pg):
     f_pg1 = fix_pg.generate()
     # Test updating comments
@@ -537,14 +552,40 @@ def test_update_processor(fix_proc):
         canvas.update_processor(f_p1)
 
 
-def test_purge_connection():
-    # TODO: Waiting for create_connection to generate fixture
-    pass
+def test_purge_connection(fix_queued_connection):
+    """Empties the connection and removes its finished drop request."""
+    conn = fix_queued_connection.generate()
+    r = canvas.purge_connection(conn.id)
+    assert isinstance(r, nifi.DropRequestDTO)
+    assert r.dropped_count > 0
+    assert canvas.list_flowfiles(conn) == []
+    # NiFi may answer 500 rather than 404 for the removed request
+    with pytest.raises(nifi.rest.ApiException):
+        nifi.FlowFileQueuesApi().get_drop_request(conn.id, r.id)
 
 
-def test_purge_process_group():
-    # TODO: Waiting for create_connection to generate fixture
-    pass
+def test_purge_process_group(fix_pg, fix_queued_connection):
+    """Returns one finished drop request per connection in the group."""
+    f_pg = fix_pg.generate()
+    conn = fix_queued_connection.generate(parent_pg=f_pg)
+    r = canvas.purge_process_group(f_pg)
+    assert len(r) == 1
+    assert conn.id in r[0].uri
+    assert canvas.list_flowfiles(conn) == []
+
+
+def test_purge_process_group_bulk(fix_pg, fix_queued_connection):
+    """One request empties the group and its child groups."""
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent, suffix='_child')
+    conns = [fix_queued_connection.generate(parent_pg=pg) for pg in (parent, child)]
+    total = sum(len(canvas.list_flowfiles(c)) for c in conns)
+    r = canvas.purge_process_group(parent, bulk=True)
+    assert len(r) == 1
+    assert r[0].dropped_count == total
+    assert all(canvas.list_flowfiles(c) == [] for c in conns)
+    with pytest.raises(nifi.rest.ApiException):
+        nifi.ProcessGroupsApi().get_drop_all_flowfiles_request(parent.id, r[0].id)
 
 
 def test_get_bulletins():
@@ -890,6 +931,138 @@ def test_create_controller(fix_cont):
         canvas.delete_controller(r1, force=True)
 
 
+def test_ensure_controller_creates(fix_pg, fix_multi_version_service):
+    """Creates the service in the group, from the requested bundle, and enables it."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    r = canvas.ensure_controller(
+        parent, conftest.test_controller_name, mv.type_name,
+        properties={mv.property_name: "hi"}, bundle=mv.v1_bundle)
+    assert r.component.parent_group_id == parent.id
+    assert r.component.bundle.version == mv.v1_bundle.version
+    assert r.component.properties[mv.property_name] == "hi"
+    assert r.component.state == "ENABLED"
+
+
+def test_ensure_controller_bundle_dict(fix_pg, fix_multi_version_service):
+    """The bundle may be given in the dict form of a BundleDTO."""
+    mv = fix_multi_version_service
+    r = canvas.ensure_controller(
+        fix_pg.generate(), conftest.test_controller_name, mv.type_name,
+        enable=False, bundle=mv.v2_bundle.to_dict())
+    assert r.component.bundle.version == mv.v2_bundle.version
+
+
+def test_ensure_controller_writes_only_on_change(fix_pg, fix_multi_version_service):
+    """An unchanged rerun makes no write and leaves the service enabled."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    first = canvas.ensure_controller(
+        parent, name, mv.type_name, properties={mv.property_name: "hi"}, bundle=mv.v1_bundle)
+    rerun = canvas.ensure_controller(parent, name, mv.type_name, properties={mv.property_name: "hi"})
+    assert rerun.revision.version == first.revision.version
+    assert rerun.component.state == "ENABLED"
+
+
+def test_ensure_controller_writes_change(fix_pg, fix_multi_version_service):
+    """A differing value is written to the existing service."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    first = canvas.ensure_controller(
+        parent, name, mv.type_name, properties={mv.property_name: "hi"}, bundle=mv.v1_bundle)
+    changed = canvas.ensure_controller(parent, name, mv.type_name, properties={mv.property_name: "bye"})
+    assert changed.id == first.id
+    assert changed.component.properties[mv.property_name] == "bye"
+
+
+def test_ensure_controller_exact_name(fix_pg, fix_multi_version_service):
+    """A service whose name only starts with the requested name is not matched."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    longer = canvas.ensure_controller(
+        parent, conftest.test_controller_name + "_old", mv.type_name,
+        enable=False, bundle=mv.v1_bundle)
+    r = canvas.ensure_controller(
+        parent, conftest.test_controller_name, mv.type_name, enable=False, bundle=mv.v1_bundle)
+    assert r.id != longer.id
+
+
+def test_ensure_controller_group_scope(fix_pg, fix_multi_version_service):
+    """Only services in the given group match, not ones in a child group."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent)
+    name = conftest.test_controller_name
+    in_child = canvas.ensure_controller(child, name, mv.type_name, bundle=mv.v1_bundle)
+    in_parent = canvas.ensure_controller(parent, name, mv.type_name, bundle=mv.v1_bundle)
+    assert in_parent.id != in_child.id
+    assert in_parent.component.parent_group_id == parent.id
+
+
+def test_ensure_controller_duplicate_name(fix_pg, fix_multi_version_service):
+    """Several services in the group with the exact name raise rather than picking one."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    canvas.create_controller(parent, mv.v1_type, name=name)
+    canvas.create_controller(parent, mv.v1_type, name=name)
+    with pytest.raises(ValueError, match="Several controller services"):
+        canvas.ensure_controller(parent, name, mv.type_name)
+
+
+def test_ensure_controller_needs_bundle(fix_pg, fix_multi_version_service):
+    """With several versions installed and no bundle, it raises and creates nothing."""
+    parent = fix_pg.generate()
+    with pytest.raises(ValueError, match="several installed versions"):
+        canvas.ensure_controller(
+            parent, conftest.test_controller_name, fix_multi_version_service.type_name)
+    assert canvas.list_all_controllers(parent.id, descendants=False) == []
+
+
+def test_ensure_controller_bundle_not_installed(fix_pg, fix_multi_version_service):
+    """A bundle version that is not installed raises."""
+    mv = fix_multi_version_service
+    with pytest.raises(ValueError, match="is not installed"):
+        canvas.ensure_controller(
+            fix_pg.generate(), conftest.test_controller_name, mv.type_name,
+            bundle=dict(mv.v1_bundle.to_dict(), version="9.9.9"))
+
+
+def test_ensure_controller_type_not_installed(fix_pg):
+    """A type that is not installed raises."""
+    with pytest.raises(ValueError, match="not available"):
+        canvas.ensure_controller(
+            fix_pg.generate(), conftest.test_controller_name,
+            "org.apache.nifi.NoSuchControllerService")
+
+
+def test_ensure_controller_type_mismatch(fix_pg, fix_multi_version_service):
+    """An existing service of another type raises."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    canvas.ensure_controller(parent, name, mv.type_name, enable=False, bundle=mv.v1_bundle)
+    with pytest.raises(ValueError, match="has type"):
+        canvas.ensure_controller(parent, name, "org.apache.nifi.csv.CSVReader")
+
+
+def test_ensure_controller_allow_dynamic(fix_pg, fix_multi_version_service):
+    """An unknown property name raises unless allow_dynamic is set."""
+    mv = fix_multi_version_service
+    parent = fix_pg.generate()
+    name = conftest.test_controller_name
+    with pytest.raises(ValueError, match="my.dynamic.prop"):
+        canvas.ensure_controller(
+            parent, name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+            enable=False, bundle=mv.v1_bundle)
+    r = canvas.ensure_controller(
+        parent, name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+        enable=False, bundle=mv.v1_bundle, allow_dynamic=True)
+    assert r.component.properties['my.dynamic.prop'] == 'value'
+
+
 # Management (controller-level) controller service type available on stock NiFi
 _MGMT_CS_TYPE = (
     "org.apache.nifi.web.client.provider.service.StandardWebClientServiceProvider"
@@ -978,6 +1151,49 @@ def test_ensure_management_controller(fix_pg):
         canvas.delete_controller(r1.id, force=True)
 
 
+def test_ensure_management_controller_bundle(fix_multi_version_service):
+    """A controller-level service is created from the requested bundle."""
+    # The fixture removes the management services of this type on teardown
+    mv = fix_multi_version_service
+    r = canvas.ensure_management_controller(
+        conftest.test_mgmt_controller_name + "_bundle", mv.type_name, enable=False, bundle=mv.v2_bundle)
+    assert r.component.bundle.version == mv.v2_bundle.version
+
+
+def test_ensure_management_controller_writes_only_on_change(fix_multi_version_service):
+    """An unchanged rerun makes no write, so the service is not restarted."""
+    mv = fix_multi_version_service
+    name = conftest.test_mgmt_controller_name
+    first = canvas.ensure_management_controller(
+        name, mv.type_name, properties={mv.property_name: "hi"}, bundle=mv.v2_bundle)
+    rerun = canvas.ensure_management_controller(name, mv.type_name, properties={mv.property_name: "hi"})
+    assert rerun.revision.version == first.revision.version
+    assert rerun.component.state == "ENABLED"
+
+
+def test_ensure_management_controller_type_mismatch(fix_multi_version_service):
+    """An existing controller-level service of another type raises."""
+    mv = fix_multi_version_service
+    name = conftest.test_mgmt_controller_name + "_type"
+    canvas.ensure_management_controller(name, mv.type_name, enable=False, bundle=mv.v1_bundle)
+    with pytest.raises(ValueError, match="has type"):
+        canvas.ensure_management_controller(name, _MGMT_CS_TYPE)
+
+
+def test_ensure_management_controller_allow_dynamic(fix_multi_version_service):
+    """An unknown property name raises unless allow_dynamic is set."""
+    mv = fix_multi_version_service
+    name = conftest.test_mgmt_controller_name + "_dynamic"
+    with pytest.raises(ValueError, match="my.dynamic.prop"):
+        canvas.ensure_management_controller(
+            name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+            enable=False, bundle=mv.v1_bundle)
+    r = canvas.ensure_management_controller(
+        name, mv.type_name, properties={'my.dynamic.prop': 'value'},
+        enable=False, bundle=mv.v1_bundle, allow_dynamic=True)
+    assert r.component.properties['my.dynamic.prop'] == 'value'
+
+
 def test_management_controller_crud():
     """Full CRUD via the shared canvas controller functions on a controller-level
     (management) controller service. This proves get/update/schedule/delete
@@ -1064,6 +1280,67 @@ def test_schedule_controller(fix_pg, fix_cont):
         r5.component.name, False, identifier_type="name", greedy=False
     )
     assert r6.component.state == 'DISABLED'
+
+
+def test_schedule_all_controllers_timeout_names_pending(fix_pg, monkeypatch):
+    """A state wait that times out names the services not yet in the state."""
+    f_pg = fix_pg.generate()
+    pending = nifi.ControllerServiceEntity(
+        id='pending-id',
+        component=nifi.ControllerServiceDTO(
+            name='pending', state='ENABLING', validation_status='VALID'))
+    monkeypatch.setattr(canvas, 'list_all_controllers', lambda *args, **kwargs: [pending])
+    monkeypatch.setattr(config, 'long_max_wait', 0)
+    with pytest.raises(ValueError, match=r"pending \(id=pending-id, state=ENABLING\)"):
+        canvas.schedule_all_controllers(f_pg.id, True)
+
+
+def _nested_groups_with_enabled_services(fix_pg, fix_cont):
+    outer = fix_pg.generate(suffix='_outer')
+    inner = fix_pg.generate(parent_pg=outer, suffix='_inner')
+    ancestor_cs = fix_cont(parent_pg=outer)
+    own_cs = fix_cont(parent_pg=inner)
+    canvas.schedule_controller(ancestor_cs, True, refresh=True)
+    canvas.schedule_controller(own_cs, True, refresh=True)
+    return inner, ancestor_cs, own_cs
+
+
+def test_schedule_all_controllers_waits_on_ancestors_by_default(fix_pg, fix_cont, monkeypatch):
+    """By default an enabled ancestor service keeps a disable wait from completing."""
+    inner, ancestor_cs, _own_cs = _nested_groups_with_enabled_services(fix_pg, fix_cont)
+    try:
+        monkeypatch.setattr(config, 'long_max_wait', 5)
+        with pytest.raises(ValueError, match=ancestor_cs.id):
+            canvas.schedule_all_controllers(inner.id, False)
+    finally:
+        monkeypatch.undo()
+        canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
+def test_schedule_all_controllers_include_ancestors_false(fix_pg, fix_cont):
+    """With include_ancestors=False only the group's own and descendant services count."""
+    inner, ancestor_cs, own_cs = _nested_groups_with_enabled_services(fix_pg, fix_cont)
+    try:
+        result = canvas.schedule_all_controllers(inner.id, False, include_ancestors=False)
+
+        assert result.state == 'DISABLED'
+        assert canvas.get_controller(own_cs.id, 'id').component.state == 'DISABLED'
+        assert canvas.get_controller(ancestor_cs.id, 'id').component.state == 'ENABLED'
+    finally:
+        canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
+def test_delete_process_group_force_ignores_ancestor_services(fix_pg, fix_cont):
+    """A forced delete disables the group's own services, not an enabled ancestor's."""
+    inner, ancestor_cs, _own_cs = _nested_groups_with_enabled_services(fix_pg, fix_cont)
+    try:
+        # the enabled service inside the group makes NiFi refuse the plain delete
+        canvas.delete_process_group(inner, force=True)
+
+        assert canvas.get_process_group(inner.id, 'id') is None
+        assert canvas.get_controller(ancestor_cs.id, 'id').component.state == 'ENABLED'
+    finally:
+        canvas.schedule_controller(ancestor_cs, False, refresh=True)
 
 
 def test_schedule_all_controllers(fix_pg, fix_cont, caplog):

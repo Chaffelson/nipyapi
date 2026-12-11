@@ -30,6 +30,7 @@ __all__ = [
     "get_registry_client",
     "ensure_registry_client",
     "update_registry_client",
+    "verify_registry_client",
     # Git-based Registry Functions (GitHub, GitLab, Bitbucket, Azure DevOps)
     "list_git_registry_buckets",
     "get_git_registry_bucket",
@@ -215,14 +216,16 @@ def update_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     """
     Updates an existing Registry Client's configuration.
 
-    This function merges provided properties with existing ones, allowing
-    partial updates. Sensitive properties (e.g., tokens) are always applied
-    if provided, since existing values cannot be inspected for comparison.
+    Only the requested properties are sent; NiFi keeps the others as they
+    are. Read-back values are never sent, because a sensitive value reads
+    back masked and would replace the stored secret. A property sent as None
+    is removed only if it is not required. Switching Authentication Type
+    leaves the inactive credential stored but unused.
 
     Args:
         client (FlowRegistryClientEntity or str): The client to update,
             as a FlowRegistryClientEntity object, client ID, or client name.
-        properties (dict, optional): Properties to update. Merged with existing.
+        properties (dict, optional): Properties to update. Others are kept.
         description (str, optional): New description. If None, keeps existing.
         refresh (bool): Whether to refresh the object before action to get
             current revision. Defaults to True.
@@ -255,16 +258,11 @@ def update_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     )
 
     with nipyapi.utils.rest_exceptions():
-        # Refresh to get current revision and properties
+        # Refresh to get current revision
         if refresh:
             target = nipyapi.nifi.ControllerApi().get_flow_registry_client(client.id)
         else:
             target = client
-
-        # Merge properties: existing + provided (provided wins)
-        merged_properties = dict(target.component.properties or {})
-        if properties:
-            merged_properties.update(properties)
 
         # Use provided description or keep existing
         new_description = description if description is not None else target.component.description
@@ -275,7 +273,7 @@ def update_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
             name=target.component.name,
             type=target.component.type,
             description=new_description,
-            properties=merged_properties,
+            properties=dict(properties or {}),
         )
 
         update_entity = nipyapi.nifi.FlowRegistryClientEntity(
@@ -377,7 +375,12 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     Returns:
         (FlowRegistryClientEntity): The registry client object (existing, updated, or new)
 
+    Raises:
+        ValueError: A client with this exact name exists with another type, or
+            several clients have this exact name. Nothing is deleted.
+
     Note:
+        Names are matched exactly.
         For NiFi Registry clients, URI mismatch triggers recreation.
         For Git-based clients, properties trigger an update (not recreation).
     """
@@ -385,45 +388,50 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     client_type = reg_type or "org.apache.nifi.registry.flow.NifiRegistryFlowRegistryClient"
     is_nifi_registry = "NifiRegistryFlowRegistryClient" in client_type
 
-    # Try to get existing client first
-    try:
-        existing = get_registry_client(name)
-        if existing:
-            # Handle both single object and list of objects
-            if isinstance(existing, list):
-                # Multiple matches - use the first one
-                log.warning(
-                    "Multiple registry clients found with name '%s', using first match", name
-                )
-                existing = existing[0]
+    def find_existing():
+        # NiFi checks name uniqueness only on REST create and update; loading a flow
+        # (VersionedFlowSynchronizer.inheritRegistryClients) does not, so duplicates
+        # can exist. Picking one of them could update or delete the wrong client.
+        found = get_registry_client(name, greedy=False)
+        if isinstance(found, list):
+            raise ValueError(
+                "Found {0} registry clients named {1}; expected one".format(len(found), name)
+            )
+        return found
 
-            # For NiFi Registry, check if URI matches
-            if is_nifi_registry and uri:
-                existing_uri = existing.component.properties.get("url", "")
-                if existing_uri == uri:
-                    log.debug("Found existing registry client with matching URI: %s", name)
-                    return existing
-
-                # URI mismatch - delete existing and create new one
-                log.debug(
-                    "Registry client %s URI mismatch (existing: %s, desired: %s) - recreating",
-                    name,
-                    existing_uri,
-                    uri,
+    existing = find_existing()
+    if existing:
+        if existing.component.type != client_type:
+            raise ValueError(
+                "Registry client {0} has type {1}, not {2}".format(
+                    name, existing.component.type, client_type
                 )
-                delete_registry_client(existing)
-            else:
-                # For Git-based registries: update if properties provided, else return existing
-                if properties:
-                    log.debug("Updating existing registry client with new properties: %s", name)
-                    return update_registry_client(
-                        existing, properties=properties, description=description
-                    )
-                log.debug("Found existing registry client: %s", name)
+            )
+
+        # For NiFi Registry, check if URI matches
+        if is_nifi_registry and uri:
+            existing_uri = existing.component.properties.get("url", "")
+            if existing_uri == uri:
+                log.debug("Found existing registry client with matching URI: %s", name)
                 return existing
-    except ValueError:
-        # Client doesn't exist, we'll create it below
-        pass
+
+            # URI mismatch - delete existing and create new one
+            log.debug(
+                "Registry client %s URI mismatch (existing: %s, desired: %s) - recreating",
+                name,
+                existing_uri,
+                uri,
+            )
+            delete_registry_client(existing)
+        else:
+            # For Git-based registries: update if properties provided, else return existing
+            if properties:
+                log.debug("Updating existing registry client with new properties: %s", name)
+                return update_registry_client(
+                    existing, properties=properties, description=description
+                )
+            log.debug("Found existing registry client: %s", name)
+            return existing
 
     # Try to create new client
     try:
@@ -436,24 +444,59 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
         # Handle race condition where client was created between check and creation
         error_msg = str(e).lower()
         if "already exists" in error_msg or "duplicate" in error_msg:
-            try:
-                existing = get_registry_client(name)
-                if existing:
-                    # Handle both single object and list of objects
-                    if isinstance(existing, list):
-                        log.warning(
-                            "Multiple registry clients found with name '%s' "
-                            "after race condition, using first match",
-                            name,
-                        )
-                        existing = existing[0]
-                    log.debug("Found existing registry client after race condition: %s", name)
-                    return existing
-            except ValueError:
-                # If we still can't find it, something else is wrong
-                pass
+            existing = find_existing()
+            if existing and existing.component.type == client_type:
+                log.debug("Found existing registry client after race condition: %s", name)
+                return existing
         # Re-raise the original exception if we can't handle it
         raise e
+
+
+def verify_registry_client(client, properties=None, greedy=True, identifier_type="auto"):
+    """Verify a Registry Client's configuration.
+
+    Verification validates the properties and then runs the client type's own
+    verification steps, which may contact external systems (a GitHub client
+    authenticates to GitHub). NiFi overlays the given properties on the live
+    configuration, so pass only the overrides to test. Read each step's
+    outcome: the request's failure_reason stays None when steps fail.
+
+    Args:
+        client (FlowRegistryClientEntity or str): Client entity, ID, or name.
+        properties (dict): Optional property overrides to verify.
+        greedy (bool): Allow partial name matching.
+        identifier_type (str): "auto", "id", or "name".
+
+    Returns:
+        list[ConfigVerificationResultDTO]: Verification results. Each has
+        verification_step_name, outcome ("SUCCESSFUL"/"FAILED"/"SKIPPED"),
+        and explanation.
+
+    Raises:
+        ValueError: Lookup fails, or the request fails or times out.
+    """
+    live = nipyapi.utils.resolve_entity(
+        client,
+        get_registry_client,
+        nipyapi.nifi.FlowRegistryClientEntity,
+        strict=True,
+        greedy=greedy,
+        identifier_type=identifier_type,
+    )
+    body = nipyapi.nifi.VerifyConfigRequestEntity(
+        request=nipyapi.nifi.VerifyConfigRequestDTO(
+            component_id=live.id,
+            properties=properties or {},
+        )
+    )
+    api = nipyapi.nifi.ControllerApi()
+    return nipyapi.canvas._run_verification_request(  # pylint: disable=protected-access
+        live.id,
+        body,
+        api.submit_registry_client_config_verification_request,
+        api.get_registry_client_verification_request,
+        api.delete_registry_client_verification_request,
+    )
 
 
 # =============================================================================
@@ -638,6 +681,7 @@ def deploy_git_registry_flow(
     version=None,
     branch=None,
     parameter_context_handling=None,
+    name=None,
 ):
     """
     Deploy a flow from a Git-based registry to the NiFi canvas.
@@ -662,6 +706,9 @@ def deploy_git_registry_flow(
             Valid values are 'KEEP_EXISTING' (reuse existing context by name)
             or 'REPLACE' (create new context with numbered suffix).
             If None, NiFi defaults to 'KEEP_EXISTING'.
+        name (str, optional): Name for the deployed Process Group. NiFi ignores
+            a name in the create body, so the group is renamed after deploy;
+            the rename keeps it UP_TO_DATE. If None, keeps the flow's name.
 
     Returns:
         :class:`~nipyapi.nifi.models.ProcessGroupEntity`: The newly deployed
@@ -746,7 +793,10 @@ def deploy_git_registry_flow(
         }
         if parameter_context_handling is not None:
             api_kwargs["parameter_context_handling_strategy"] = parameter_context_handling
-        return nipyapi.nifi.ProcessGroupsApi().create_process_group(**api_kwargs)
+        pg = nipyapi.nifi.ProcessGroupsApi().create_process_group(**api_kwargs)
+    if name is not None:
+        pg = nipyapi.canvas.update_process_group(pg, {"name": name})
+    return pg
 
 
 def update_git_flow_ver(
@@ -1347,20 +1397,15 @@ def revert_flow_ver(process_group, wait=False, greedy=True, identifier_type="aut
         if not wait:
             return revert_request
 
-        # Wait for revert to complete by monitoring version control state
-        # NiFi cleans up revert requests quickly, so we poll state instead
-        def _revert_complete():
-            vci = nipyapi.nifi.VersionsApi().get_version_information(process_group.id)
-            # Revert is complete when state is no longer LOCALLY_MODIFIED
-            # and not in a transitional state
-            state = vci.version_control_information.state
-            if state == "LOCALLY_MODIFIED":
-                return False  # Still reverting or not started
-            if state in ("UP_TO_DATE", "STALE", "SYNC_FAILURE"):
-                return True  # Revert completed (success or failure)
-            return False  # Unknown state, keep waiting
-
-        nipyapi.utils.wait_to_complete(_revert_complete)
+        # Wait for the revert request itself, not the version state: a group
+        # with no local changes reads UP_TO_DATE while the revert is still
+        # being applied.
+        request_id = revert_request.request.request_id
+        nipyapi.utils.wait_for_request(
+            lambda: nipyapi.nifi.VersionsApi().get_revert_request(request_id),
+            lambda: nipyapi.nifi.VersionsApi().delete_revert_request(request_id),
+            nipyapi_max_wait=nipyapi.config.long_max_wait,
+        )
 
         # Return the final version control state
         return nipyapi.nifi.VersionsApi().get_version_information(process_group.id)

@@ -10,6 +10,7 @@ NAR Functions:
     - get_nar() - Get summary of a specific NAR
     - get_nar_details() - Get component types in a NAR
     - get_nar_by_coordinate() - Find NAR by Maven coordinate
+    - read_nar_coordinate() - Read a NAR file's coordinate from its manifest
     - download_nar() - Download a NAR file
     - delete_nar() - Remove an installed NAR
 
@@ -38,8 +39,11 @@ Example::
     >>> proc = nipyapi.extensions.wait_for_processor_init(proc)
 """
 
+import hashlib
+import io
 import logging
 import os
+import zipfile
 
 import nipyapi
 
@@ -154,7 +158,62 @@ def get_nar_by_coordinate(group, artifact, version=None):
     return matches if matches else None
 
 
-def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120):
+def read_nar_coordinate(file_path=None, file_bytes=None):
+    """
+    Read a NAR file's Maven coordinate from its ``META-INF/MANIFEST.MF``.
+
+    Manifest continuation lines (a line starting with a single space) are
+    joined to the previous value.
+
+    Args:
+        file_path (str, optional): Path to NAR file on disk
+        file_bytes (bytes, optional): NAR file contents as bytes
+
+    Returns:
+        dict: ``{'group': ..., 'artifact': ..., 'version': ...}`` from the
+            ``Nar-Group``, ``Nar-Id`` and ``Nar-Version`` manifest fields
+
+    Raises:
+        ValueError: If neither file_path nor file_bytes is provided, or if any
+            coordinate field is missing from the manifest
+        FileNotFoundError: If file_path doesn't exist
+        KeyError: If the file has no ``META-INF/MANIFEST.MF``
+        zipfile.BadZipFile: If the input is not a zip archive
+
+    Example::
+
+        >>> coord = nipyapi.extensions.read_nar_coordinate('/path/to/my.nar')
+        >>> nipyapi.extensions.get_nar_by_coordinate(
+        ...     coord['group'], coord['artifact'], coord['version']
+        ... )
+    """
+    if file_path is None and file_bytes is None:
+        raise ValueError("Either file_path or file_bytes must be provided")
+    if file_path is not None and not os.path.exists(file_path):
+        raise FileNotFoundError(f"NAR file not found: {file_path}")
+
+    source = file_path if file_path is not None else io.BytesIO(file_bytes)
+    with zipfile.ZipFile(source) as zf:
+        raw = zf.read("META-INF/MANIFEST.MF").decode("utf-8")
+
+    fields = {}
+    key = None
+    for line in raw.splitlines():
+        if line.startswith(" ") and key is not None:
+            fields[key] += line[1:]
+        elif ":" in line:
+            key, value = line.split(":", 1)
+            key = key.strip()
+            fields[key] = value.lstrip()
+
+    names = {"group": "Nar-Group", "artifact": "Nar-Id", "version": "Nar-Version"}
+    missing = [field for field in names.values() if not fields.get(field)]
+    if missing:
+        raise ValueError(f"NAR manifest is missing: {', '.join(missing)}")
+    return {name: fields[field] for name, field in names.items()}
+
+
+def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120, skip_existing=False):
     """
     Upload a NAR file to NiFi and wait for installation to complete.
 
@@ -170,13 +229,21 @@ def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120):
         filename (str, optional): Filename for the NAR. Required if using file_bytes,
             defaults to basename of file_path otherwise.
         timeout (int): Maximum seconds to wait for both phases (default: 120)
+        skip_existing (bool): If True, and a NAR with the same coordinate and
+            SHA-256 digest is already installed, return it without uploading.
+            A matching NAR that failed or is still installing is uploaded
+            again. Re-uploading an installed coordinate replaces the NAR, and stops
+            and reloads the components using it (default: False)
 
     Returns:
         :class:`~nipyapi.nifi.models.NarSummaryDTO`: Installed NAR summary
 
     Raises:
-        ValueError: If neither file_path nor file_bytes provided, or installation fails
+        ValueError: If neither file_path nor file_bytes provided, installation
+            fails, or with skip_existing the manifest lacks a coordinate field
         FileNotFoundError: If file_path doesn't exist
+        KeyError: With skip_existing, if the file has no ``META-INF/MANIFEST.MF``
+        zipfile.BadZipFile: With skip_existing, if the input is not a zip archive
 
     Example::
 
@@ -198,6 +265,18 @@ def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120):
             file_bytes = f.read()
     elif filename is None:
         raise ValueError("filename is required when using file_bytes")
+
+    if skip_existing:
+        coord = read_nar_coordinate(file_bytes=file_bytes)
+        existing = get_nar_by_coordinate(coord["group"], coord["artifact"], coord["version"])
+        if (
+            existing
+            and str(existing.state or "").upper() == "INSTALLED"
+            and existing.install_complete
+            and existing.digest == hashlib.sha256(file_bytes).hexdigest()
+        ):
+            log.info("NAR already installed with same digest: %s", existing.identifier)
+            return existing
 
     log.info("Uploading NAR: %s (%d bytes)", filename, len(file_bytes))
 

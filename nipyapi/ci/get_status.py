@@ -12,15 +12,36 @@ import nipyapi
 log = logging.getLogger(__name__)
 
 
+def _component_detail(entity, status):
+    """id, name, type, status and validation of a processor or controller service."""
+    component = entity.component
+    return {
+        "id": entity.id,
+        "name": component.name,
+        "type": component.type,
+        "status": status,
+        "validation_status": component.validation_status or "",
+        "validation_errors": list(component.validation_errors or []),
+    }
+
+
 def get_status(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     process_group_id: Optional[str] = None,
+    include_components: Optional[bool] = None,
 ) -> dict:
     """
     Get comprehensive status information for a process group.
 
+    Processors, ports and controller services are counted for the process
+    group and its descendants. Controller services inherited from ancestor
+    groups are not counted, as they belong to another flow.
+
     Args:
         process_group_id: ID of the process group. Env: NIFI_PROCESS_GROUP_ID.
                          If not provided, defaults to root process group.
+        include_components: Also list each processor and controller service
+            with its status and validation. Env: NIFI_INCLUDE_COMPONENTS
+            (default: false)
 
     Returns:
         dict with status information including:
@@ -31,6 +52,9 @@ def get_status(  # pylint: disable=too-many-locals,too-many-branches,too-many-st
         - Version control info (versioned, version_id, version_state, etc.)
         - Parameter context info
         - Bulletin counts (warnings/errors)
+        - With include_components: ``processors`` and ``controllers``, lists
+          of dicts with id, name, type, status (processor run status or
+          controller state), validation_status and validation_errors
     Example::
 
         # Get status of specific process group
@@ -38,8 +62,19 @@ def get_status(  # pylint: disable=too-many-locals,too-many-branches,too-many-st
 
         # Get status of entire canvas (root process group)
         nipyapi ci get_status
+
+        # Include each processor and controller service
+        nipyapi ci get_status --process_group_id PG_ID --include_components
+
+        # Programmatic: names of processors that are not running
+        status = nipyapi.ci.get_status(pg_id, include_components=True)
+        idle = [p["name"] for p in status["processors"] if p["status"] != "Running"]
     """
     process_group_id = process_group_id or os.environ.get("NIFI_PROCESS_GROUP_ID")
+    if include_components is None:
+        include_components = nipyapi.utils.getenv_bool("NIFI_INCLUDE_COMPONENTS", default=False)
+    else:
+        include_components = nipyapi.utils.parse_bool(include_components, default=False)
 
     # Default to root process group if not specified (safe for read-only operation)
     is_root = False
@@ -136,18 +171,26 @@ def get_status(  # pylint: disable=too-many-locals,too-many-branches,too-many-st
         result["bytes_read"] = str(agg.bytes_read or 0)
         result["bytes_written"] = str(agg.bytes_written or 0)
 
-    # Controller services
-    controllers = nipyapi.canvas.list_all_controllers(process_group_id, descendants=True)
-    if controllers:
-        enabled = sum(1 for c in controllers if c.component.state == "ENABLED")
-        disabled_ctrl = sum(1 for c in controllers if c.component.state == "DISABLED")
-        result["total_controllers"] = str(len(controllers))
-        result["enabled_controllers"] = str(enabled)
-        result["disabled_controllers"] = str(disabled_ctrl)
-    else:
-        result["total_controllers"] = "0"
-        result["enabled_controllers"] = "0"
-        result["disabled_controllers"] = "0"
+    # Controller services owned by this PG and its descendants
+    controllers = (
+        nipyapi.canvas.list_all_controllers(
+            process_group_id, descendants=True, include_ancestors=False
+        )
+        or []
+    )
+    result["total_controllers"] = str(len(controllers))
+    result["enabled_controllers"] = str(
+        sum(1 for c in controllers if c.component.state == "ENABLED")
+    )
+    result["disabled_controllers"] = str(
+        sum(1 for c in controllers if c.component.state == "DISABLED")
+    )
+
+    if include_components:
+        result["processors"] = [
+            _component_detail(p, p.status.run_status if p.status else "") for p in processors
+        ]
+        result["controllers"] = [_component_detail(c, c.component.state) for c in controllers]
 
     # Version control info
     vci = pg.component.version_control_information

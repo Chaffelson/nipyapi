@@ -547,6 +547,8 @@ Parameter                      Description                                   Env
   - ``state``: Version state (UP_TO_DATE, STALE, LOCALLY_MODIFIED, etc.)
   - ``modified``: Whether local changes exist
   - ``flow_name``, ``bucket_name``: Registry flow info
+  - ``registry_id``, ``bucket_id``, ``flow_id``: Registry identifiers (empty if not versioned)
+  - ``running_count``, ``stopped_count``: Component run counts
 
 purge_flowfiles
 ---------------

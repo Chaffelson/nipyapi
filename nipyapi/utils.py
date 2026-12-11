@@ -36,6 +36,8 @@ __all__ = [
     "resolve_schedule_state",
     "wait_to_complete",
     "wait_for_request",
+    "wait_for_validation",
+    "needs_property_write",
     "is_endpoint_up",
     "set_endpoint",
     "infer_object_label_from_class",
@@ -497,19 +499,34 @@ def wait_to_complete(test_function, *args, **kwargs):
     raise ValueError("Timed Out waiting for {0} to complete".format(test_function.__name__))
 
 
-def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_max_wait=None):
+def wait_for_request(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    get_request,
+    delete_request,
+    nipyapi_delay=None,
+    nipyapi_max_wait=None,
+    request_attr="request",
+    complete_attr="complete",
+):
     """Wait for a submitted NiFi request and delete it only after completion.
 
-    An unfinished request is not deleted on timeout, polling error or interruption:
-    deleting it would cancel the operation. Individual verification result outcomes
-    are returned unchanged; only the request-level failure_reason raises an error.
+    An unfinished request is not deleted on timeout, polling error or interruption,
+    because deleting a NiFi request cancels the operation: a parameter context
+    update stops partway and leaves the components it stopped stopped, and a drop
+    stops with FlowFiles still queued. The operation instead runs to completion on
+    the server, and NiFi expires the finished request itself. Individual
+    verification result outcomes are returned unchanged; only the request-level
+    failure_reason raises an error.
 
     Args:
         get_request: Bound callback returning an entity with a request DTO whose
-            complete and failure_reason fields describe the operation.
+            completion and failure_reason fields describe the operation.
         delete_request: Bound callback deleting the submitted request.
         nipyapi_delay (float): Poll interval; defaults to config.short_retry_delay.
         nipyapi_max_wait (float): Timeout; defaults to config.short_max_wait.
+        request_attr (str): Entity attribute holding the request DTO; defaults to
+            "request". A drop request uses "drop_request".
+        complete_attr (str): DTO field that is truthy once the request has
+            completed; defaults to "complete". A drop request uses "finished".
 
     Returns:
         The completed request DTO, retained before deletion.
@@ -521,8 +538,8 @@ def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_ma
     """
 
     def completed():
-        request = get_request().request
-        return request if request.complete else False
+        request = getattr(get_request(), request_attr)
+        return request if getattr(request, complete_attr) else False
 
     result = wait_to_complete(
         completed,
@@ -542,6 +559,76 @@ def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_ma
     if result.failure_reason:
         raise ValueError(result.failure_reason)
     return result
+
+
+def needs_property_write(component, properties):
+    """Return True if writing the requested properties would change a component.
+
+    For ensure functions, which should only write when something changed. A
+    requested sensitive property always counts as a change, because NiFi reads
+    sensitive values back masked and they cannot be compared. Only the requested
+    keys are compared; properties not requested are ignored. NiFi holds values as
+    strings, so a requested number or bool is compared as NiFi would store it
+    (5 as "5", True as "true").
+
+    Args:
+        component: A component DTO with descriptors and properties, such as
+            ControllerServiceDTO or ParameterProviderDTO.
+        properties (dict): The requested property names and values.
+
+    Returns:
+        bool: True if any requested property is sensitive or differs.
+    """
+    descriptors = component.descriptors or {}
+    current = component.properties or {}
+    return any(
+        getattr(descriptors.get(key), "sensitive", False)
+        or current.get(key) != _as_property_string(value)
+        for key, value in (properties or {}).items()
+    )
+
+
+def _as_property_string(value):
+    """Return a requested property value as NiFi stores it; None stays None."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def wait_for_validation(get_entity, nipyapi_max_wait=None):
+    """Wait until a component's validation_status is no longer VALIDATING.
+
+    Reads entity.component.validation_status, which processor, controller
+    service, parameter provider and registry client DTOs all carry. This only
+    waits for NiFi to finish validating; it does not run the verify_* checks.
+    NiFi's own start and enable calls already retry while a component is
+    validating, so call this when you need the settled status itself.
+
+    Args:
+        get_entity: Zero-argument callable returning a fresh component entity.
+        nipyapi_max_wait (float): Timeout; defaults to config.long_max_wait,
+            because slow validations (a service that contacts an external
+            system) are what this waits for.
+
+    Returns:
+        The refreshed entity, whose status is VALID, INVALID or similar.
+
+    Raises:
+        ValueError: Timed out while still VALIDATING.
+    """
+
+    def validated():
+        entity = get_entity()
+        return entity if entity.component.validation_status != "VALIDATING" else False
+
+    return wait_to_complete(
+        validated,
+        nipyapi_max_wait=(
+            nipyapi.config.long_max_wait if nipyapi_max_wait is None else nipyapi_max_wait
+        ),
+    )
 
 
 def is_endpoint_up(endpoint_url):  # pylint: disable=too-many-return-statements

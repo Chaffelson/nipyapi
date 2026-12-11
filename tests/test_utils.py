@@ -242,6 +242,29 @@ def test_wait_for_request(scenario):
         assert events == ['poll', 'poll', 'delete']
 
 
+@pytest.mark.parametrize('scenario', ['success', 'server'])
+def test_wait_for_request_named_fields(scenario):
+    """A drop request names its DTO attribute and completion field."""
+    events = []
+    finished = nifi.DropRequestDTO(finished=True, failure_reason=(
+        'drop failed' if scenario == 'server' else None))
+    responses = iter([nifi.DropRequestDTO(finished=False), finished])
+
+    def get_request():
+        events.append('poll')
+        return nifi.DropRequestEntity(drop_request=next(responses))
+
+    kwargs = {'nipyapi_delay': 0, 'nipyapi_max_wait': 1,
+              'request_attr': 'drop_request', 'complete_attr': 'finished'}
+    if scenario == 'server':
+        with pytest.raises(ValueError, match='^drop failed$'):
+            utils.wait_for_request(get_request, lambda: events.append('delete'), **kwargs)
+    else:
+        assert utils.wait_for_request(
+            get_request, lambda: events.append('delete'), **kwargs) is finished
+    assert events == ['poll', 'poll', 'delete']
+
+
 def test_wait_for_request_timing(monkeypatch):
     """Delegate timing to the existing polling utility, with runtime defaults."""
     timings = []
@@ -261,6 +284,63 @@ def test_wait_for_request_timing(monkeypatch):
         {'nipyapi_delay': 0.25, 'nipyapi_max_wait': 7},
         {'nipyapi_delay': 1, 'nipyapi_max_wait': 99},
     ]
+
+
+def test_needs_property_write():
+    """Only a differing or sensitive requested property needs a write."""
+    component = nifi.ControllerServiceDTO(
+        properties={'Greeting': 'hi', 'Password': '********', 'Other': 'x'},
+        descriptors={'Password': nifi.PropertyDescriptorDTO(name='Password', sensitive=True)})
+    assert not utils.needs_property_write(component, None)
+    assert not utils.needs_property_write(component, {'Greeting': 'hi'})
+    assert utils.needs_property_write(component, {'Greeting': 'hello'})
+    assert utils.needs_property_write(component, {'Password': '********'})
+    assert utils.needs_property_write(component, {'New': 'value'})
+
+
+def test_needs_property_write_non_string_values():
+    """A number or bool is compared as the string NiFi stores, so an unchanged rerun is no write."""
+    component = nifi.ControllerServiceDTO(
+        properties={'Size': '5', 'Enabled': 'true', 'Unset': None}, descriptors={})
+    assert not utils.needs_property_write(component, {'Size': 5, 'Enabled': True, 'Unset': None})
+    assert utils.needs_property_write(component, {'Size': 6})
+    assert utils.needs_property_write(component, {'Enabled': False})
+    assert utils.needs_property_write(component, {'Size': None})
+
+
+def test_wait_for_validation_settles(monkeypatch):
+    """Polls past VALIDATING and returns the entity once validation settles."""
+    # Zero delay keeps the polling fast; the delay is not under test
+    monkeypatch.setattr(conftest.nipyapi.config, 'short_retry_delay', 0)
+    states = iter(['VALIDATING', 'VALIDATING', 'VALID'])
+
+    def settling():
+        return nifi.ProcessorEntity(
+            component=nifi.ProcessorDTO(validation_status=next(states)))
+
+    assert utils.wait_for_validation(
+        settling, nipyapi_max_wait=1).component.validation_status == 'VALID'
+
+
+def test_wait_for_validation_times_out(monkeypatch):
+    """Raises once the wait expires while the component is still VALIDATING."""
+    monkeypatch.setattr(conftest.nipyapi.config, 'short_retry_delay', 0)
+
+    def pending():
+        return nifi.ControllerServiceEntity(
+            component=nifi.ControllerServiceDTO(validation_status='VALIDATING'))
+
+    with pytest.raises(ValueError, match='Timed Out'):
+        utils.wait_for_validation(pending, nipyapi_max_wait=0.05)
+
+
+def test_wait_for_validation_live(fix_cont):
+    """Returns the refreshed entity for a real controller service."""
+    cont = fix_cont()
+    result = utils.wait_for_validation(
+        lambda: conftest.nipyapi.canvas.get_controller(cont.id, 'id'))
+    assert result.id == cont.id
+    assert result.component.validation_status != 'VALIDATING'
 
 
 class TestIsUuid:

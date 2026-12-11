@@ -55,6 +55,7 @@ __all__ = [
     "delete_connection",
     "get_component_connections",
     "create_controller",
+    "ensure_controller",
     "list_all_management_controllers",
     "get_management_controller",
     "create_management_controller",
@@ -394,8 +395,10 @@ def schedule_process_group(process_group_id, scheduled, greedy=True, identifier_
 
     Raises:
         TypeError: If process_group_id is not a string or ProcessGroupEntity.
-        ValueError: If process group not found, multiple matches found, or
-            scheduled is not a bool or valid state string.
+        ValueError: If process group not found, multiple matches found,
+            scheduled is not a bool or valid state string, or a stop's threads
+            do not halt within config.long_max_wait (the error names the
+            processors still running threads).
 
     """
     process_group = nipyapi.utils.resolve_entity(
@@ -420,20 +423,25 @@ def schedule_process_group(process_group_id, scheduled, greedy=True, identifier_
         return False
 
     result = schedule_components(pg_id=process_group_id, scheduled=target_state)
-    # If target scheduled state was successfully updated
-    if result:
-        # If we want to stop the process group
-        if target_state == "STOPPED":
-            # Test that the processor threads have halted
-            stop_test = nipyapi.utils.wait_to_complete(
-                _running_schedule_process_group, process_group_id
+    # If we stopped the process group, wait for its processor threads to halt
+    if result and target_state == "STOPPED":
+        try:
+            nipyapi.utils.wait_to_complete(
+                _running_schedule_process_group,
+                process_group_id,
+                nipyapi_max_wait=nipyapi.config.long_max_wait,
             )
-            if stop_test:
-                # Return True if we stopped the Process Group
-                return result
-            # Return False if we scheduled a stop, but it didn't stop
-            return False
-    # Return the True or False result if we were trying to start it
+        except ValueError as e:
+            busy = [
+                f"{p.component.name} (id={p.id})"
+                for p in list_all_processors(process_group_id)
+                if p.status.aggregate_snapshot.active_thread_count
+            ]
+            raise ValueError(
+                f"Process Group {process_group_id} did not stop within "
+                f"{nipyapi.config.long_max_wait}s; processors with active threads: "
+                f"{', '.join(busy) or 'none reported'}"
+            ) from e
     return result
 
 
@@ -447,7 +455,7 @@ def delete_process_group(
         process_group (ProcessGroupEntity or str): The target Process Group,
             as a ProcessGroupEntity object, process group ID, or name.
         force (bool): Stop, purge and clean the target Process Group before
-            deletion. Experimental.
+            deletion.
         refresh (bool): Whether to refresh the state first
         greedy (bool): For name lookup, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifier:
@@ -458,7 +466,9 @@ def delete_process_group(
 
     Raises:
         TypeError: If process_group is not a string or ProcessGroupEntity.
-        ValueError: If process group not found or multiple matches found.
+        ValueError: If process group not found or multiple matches found, or
+            NiFi refuses the delete. With force, the error names the processors
+            or controller services that did not stop or disable in time.
 
     """
     process_group = nipyapi.utils.resolve_entity(
@@ -491,13 +501,16 @@ def delete_process_group(
                 if pg_id in [con.destination_group_id, con.source_group_id]:
                     delete_connection(con)
             # Disable all Controller Services inside the PG
-            schedule_all_controllers(pg_id, scheduled=False)
+            schedule_all_controllers(pg_id, scheduled=False, include_ancestors=False)
 
             # have to refresh revision after changes
             target = nipyapi.nifi.ProcessGroupsApi().get_process_group(pg_id)
-            return nipyapi.nifi.ProcessGroupsApi().remove_process_group(
-                id=target.id, version=target.revision.version, client_id=target.revision.client_id
-            )
+            with nipyapi.utils.rest_exceptions():
+                return nipyapi.nifi.ProcessGroupsApi().remove_process_group(
+                    id=target.id,
+                    version=target.revision.version,
+                    client_id=target.revision.client_id,
+                )
         raise ValueError(e.body) from e
 
 
@@ -1680,31 +1693,25 @@ def purge_connection(con_id):
         con_id (str): The UUID of the Connection to be purged
 
     Returns:
-        :class:`~nipyapi.nifi.models.DropRequestEntity`: The status reporting object for the drop
-        request.
+        :class:`~nipyapi.nifi.models.DropRequestDTO`: The completed drop
+            request, deleted from the server once finished.
+
+    Raises:
+        ValueError: Timeout or the drop request's failure_reason. On timeout the
+            unfinished request is left to finish on the server, because deleting
+            it would cancel the drop and leave FlowFiles queued.
 
     """
-
-    def _autumn_leaves(con_id_, drop_request_):
-        test_obj = (
-            nipyapi.nifi.FlowFileQueuesApi()
-            .get_drop_request(con_id_, drop_request_.drop_request.id)
-            .drop_request
-        )
-        if not test_obj.finished:
-            return False
-        if test_obj.failure_reason:
-            raise ValueError(
-                "Unable to complete drop request{0}, error was {1}".format(
-                    test_obj, test_obj.drop_request.failure_reason
-                )
-            )
-        return True
-
+    api = nipyapi.nifi.FlowFileQueuesApi()
     with nipyapi.utils.rest_exceptions():
-        drop_req = nipyapi.nifi.FlowFileQueuesApi().create_drop_request(con_id)
-    assert isinstance(drop_req, nipyapi.nifi.DropRequestEntity)
-    return nipyapi.utils.wait_to_complete(_autumn_leaves, con_id, drop_req)
+        drop_id = api.create_drop_request(con_id).drop_request.id
+    return nipyapi.utils.wait_for_request(
+        lambda: api.get_drop_request(con_id, drop_id),
+        lambda: api.remove_drop_request(con_id, drop_id),
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
+        request_attr="drop_request",
+        complete_attr="finished",
+    )
 
 
 def list_flowfiles(connection, limit=100):
@@ -2024,7 +2031,7 @@ def peek_flowfiles(connection, limit=1):
     return result
 
 
-def purge_process_group(process_group, stop=False, greedy=True, identifier_type="auto"):
+def purge_process_group(process_group, stop=False, greedy=True, identifier_type="auto", bulk=False):
     """
     Purges the connections in a given Process Group of FlowFiles, and
     optionally stops it first
@@ -2036,14 +2043,21 @@ def purge_process_group(process_group, stop=False, greedy=True, identifier_type=
         greedy (bool): For name lookup, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifier:
             "auto" (default) detects UUID vs name, "id" or "name" to force.
+        bulk (bool): If True, drop FlowFiles from every connection in the
+            Process Group and its child groups with one request.
 
     Returns:
-        (list[dict{ID:True|False}]): Result set. A list of Dicts of
-    Connection IDs mapped to True or False for success of each connection
+        (list[DropRequestDTO]): The completed drop requests, each deleted from
+            the server once finished: one per connection, or with bulk=True a
+            single request for the whole group with aggregate counts. Each
+            request's uri names the connection or group it emptied.
 
     Raises:
         TypeError: If process_group is not a string or ProcessGroupEntity.
-        ValueError: If process group not found or multiple matches found.
+        ValueError: If process group not found or multiple matches found,
+            or a drop request fails or times out. On timeout the unfinished
+            request is left to finish on the server, because deleting it would
+            cancel the drop and leave FlowFiles queued.
 
     """
     process_group = nipyapi.utils.resolve_entity(
@@ -2060,11 +2074,20 @@ def purge_process_group(process_group, stop=False, greedy=True, identifier_type=
             raise ValueError(
                 "Unable to stop Process Group {0} for purging".format(process_group.id)
             )
-    cons = list_all_connections(process_group.id)
-    result = []
-    for con in cons:
-        result.append({con.id: str(purge_connection(con.id))})
-    return result
+    if bulk:
+        api = nipyapi.nifi.ProcessGroupsApi()
+        with nipyapi.utils.rest_exceptions():
+            drop_id = api.create_empty_all_connections_request(process_group.id).drop_request.id
+        return [
+            nipyapi.utils.wait_for_request(
+                lambda: api.get_drop_all_flowfiles_request(process_group.id, drop_id),
+                lambda: api.remove_drop_request1(process_group.id, drop_id),
+                nipyapi_max_wait=nipyapi.config.long_max_wait,
+                request_attr="drop_request",
+                complete_attr="finished",
+            )
+        ]
+    return [purge_connection(con.id) for con in list_all_connections(process_group.id)]
 
 
 def get_bulletins():
@@ -2139,6 +2162,122 @@ def create_controller(parent_pg, controller, name=None):
                 ),
             ),
         )
+
+
+def _controller_type_for_create(controller_type, bundle=None):
+    """Return the installed DocumentedTypeDTO to create a controller service from.
+
+    The exact type lookup returns a list when several versions are installed; NiFi
+    would refuse a create without a bundle, so one must be chosen. bundle is a
+    BundleDTO or its dict form, as found on the type entries.
+    """
+    types = get_controller_type(controller_type, identifier_type="name", greedy=False)
+    if not types:
+        raise ValueError(
+            f"Controller service type '{controller_type}' is not available on this NiFi instance"
+        )
+    types = types if isinstance(types, list) else [types]
+
+    def coordinate(b):
+        b = b if isinstance(b, dict) else b.to_dict()
+        return (b.get("group"), b.get("artifact"), b.get("version"))
+
+    installed = ", ".join(":".join(map(str, coordinate(t.bundle))) for t in types)
+    if bundle is None:
+        if len(types) == 1:
+            return types[0]
+        raise ValueError(
+            f"Controller service type '{controller_type}' has several installed versions "
+            f"({installed}); pass bundle to choose one"
+        )
+    for doc_type in types:
+        if coordinate(doc_type.bundle) == coordinate(bundle):
+            return doc_type
+    raise ValueError(
+        f"Bundle {':'.join(map(str, coordinate(bundle)))} is not installed for "
+        f"'{controller_type}'; installed: {installed}"
+    )
+
+
+def _converge_controller(controller, controller_type, properties, enable, allow_dynamic=False):
+    """Write changed properties and enable an ensured controller service only when needed."""
+    if controller.component.type != controller_type:
+        raise ValueError(
+            f"Controller service {controller.component.name} has type "
+            f"{controller.component.type}, not {controller_type}"
+        )
+    if nipyapi.utils.needs_property_write(controller.component, properties):
+        # prepare_controller_config validates the keys against the descriptors, so a
+        # typo raises instead of creating a dynamic property unless allow_dynamic;
+        # auto_disable lets an enabled service be reconfigured.
+        config = prepare_controller_config(controller, properties, allow_dynamic=allow_dynamic)
+        controller = update_controller(controller, update=config, auto_disable=True)
+    if enable and controller.component.state != "ENABLED":
+        controller = schedule_controller(controller, scheduled=True, refresh=True)
+    return controller
+
+
+def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    parent_pg,
+    name,
+    controller_type,
+    properties=None,
+    enable=True,
+    bundle=None,
+    *,
+    allow_dynamic=False,
+):
+    """Get or create a controller service in a process group by exact name.
+
+    The name must match exactly, case-sensitively, among the services that live in
+    parent_pg itself (not inherited or descendant services); several matches raise.
+    A missing service is created from the installed type, selected by bundle when
+    several versions are installed. An existing service is written only when a
+    requested non-sensitive value differs from the live value, or a sensitive
+    property is requested, because NiFi reads sensitive values back masked. A write
+    sends all requested properties, disabling and re-enabling the service if needed.
+    The service is enabled only when enable is True and it is not already enabled.
+    The bundle of an existing service is not checked.
+
+    Args:
+        parent_pg (ProcessGroupEntity): Process group holding the service.
+        name (str): Exact controller service name.
+        controller_type (str): Full controller service class name, e.g.
+            ``org.apache.nifi.json.JsonTreeReader``.
+        properties (dict): Optional property names and values.
+        enable (bool): Enable the service if it is not enabled. Defaults to True.
+        bundle (BundleDTO or dict): Optional bundle, used when creating; a dict
+            needs group, artifact and version.
+        allow_dynamic (bool): Allow property names the service type does not
+            define, creating them as dynamic properties. Defaults to False, so an
+            unknown name raises.
+
+    Returns:
+        ControllerServiceEntity: The created, updated or unchanged service.
+
+    Raises:
+        ValueError: Several services have the name, an existing service has another
+            type, the type is not installed, several versions are installed and no
+            bundle is given, the bundle is not installed, or a property name is
+            unknown and allow_dynamic is False.
+    """
+    assert isinstance(parent_pg, nipyapi.nifi.ProcessGroupEntity)
+    assert isinstance(name, str)
+    assert isinstance(controller_type, str)
+    assert properties is None or isinstance(properties, dict)
+    controller = nipyapi.utils.filter_obj(
+        list_all_controllers(parent_pg.id, descendants=False, include_ancestors=False),
+        name,
+        "name",
+        greedy=False,
+    )
+    if isinstance(controller, list):
+        raise ValueError(f"Several controller services in this group are named '{name}'")
+    if not controller:
+        controller = create_controller(
+            parent_pg, _controller_type_for_create(controller_type, bundle), name=name
+        )
+    return _converge_controller(controller, controller_type, properties, enable, allow_dynamic)
 
 
 def list_all_management_controllers():
@@ -2229,30 +2368,44 @@ def create_management_controller(controller, name=None):
         )
 
 
-def ensure_management_controller(name, controller_type, properties=None, enable=True):
+def ensure_management_controller(  # pylint: disable=too-many-arguments
+    name, controller_type, properties=None, enable=True, bundle=None, *, allow_dynamic=False
+):
     """
     Ensure a controller-level (management) Controller Service exists, is
     configured, and (optionally) enabled. Idempotent by name.
 
-    Composes the existing controller-service functions: finds an existing
-    controller-level service by exact name (process-group services are ignored),
-    creates it via :func:`create_management_controller` if
-    absent, applies ``properties`` via :func:`update_controller`, and enables it
-    via :func:`schedule_controller`.
+    Finds an existing controller-level service by exact, case-sensitive name
+    (process-group services are ignored), or creates it via
+    :func:`create_management_controller`, selecting the installed type by
+    ``bundle`` when several versions are installed. Properties are written only
+    when a requested non-sensitive value differs from the live value, or a
+    sensitive property is requested, because NiFi reads sensitive values back
+    masked; a write sends all requested properties, disabling and re-enabling the
+    service if needed. The service is enabled only when it is not already enabled.
+    The bundle of an existing service is not checked.
 
     Args:
-        name (str): Controller Service name (used for idempotent lookup).
+        name (str): Exact Controller Service name (used for idempotent lookup).
         controller_type (str): Fully-qualified controller service class name,
             e.g. ``org.apache.nifi.oauth2.StandardOauth2AccessTokenProvider``.
         properties (dict, optional): Properties to set on the service.
         enable (bool): Whether to enable the service (default True).
+        bundle (BundleDTO or dict, optional): Bundle to use when creating; a
+            dict needs group, artifact and version.
+        allow_dynamic (bool): Allow property names the service type does not
+            define, creating them as dynamic properties. Defaults to False, so an
+            unknown name raises.
 
     Returns:
         :class:`~nipyapi.nifi.models.ControllerServiceEntity`: The ensured controller service
 
     Raises:
         ValueError: If the controller service type is not available on this NiFi,
-            or several controller-level services have the name.
+            several controller-level services have the name, an existing service
+            has another type, several versions are installed and no bundle is
+            given, the bundle is not installed, or a property name is unknown and
+            allow_dynamic is False.
 
     """
     assert isinstance(name, str)
@@ -2262,23 +2415,10 @@ def ensure_management_controller(name, controller_type, properties=None, enable=
     if isinstance(controller, list):
         raise ValueError(f"Several controller-level services are named '{name}'")
     if not controller:
-        cs_type = get_controller_type(controller_type, identifier_type="name", greedy=False)
-        if cs_type is None:
-            raise ValueError(
-                f"Controller service type '{controller_type}' is not available "
-                "on this NiFi instance"
-            )
-        controller = create_management_controller(cs_type, name=name)
-    if properties:
-        # Validate the property keys against the service descriptors (same guard
-        # as elsewhere), so a typo raises instead of silently creating a dynamic
-        # property. auto_disable lets us re-apply to an existing, already-enabled
-        # service (idempotent re-invocation) instead of raising.
-        config = prepare_controller_config(controller, properties)
-        controller = update_controller(controller, update=config, auto_disable=True)
-    if enable:
-        controller = schedule_controller(controller, scheduled=True, refresh=True)
-    return controller
+        controller = create_management_controller(
+            _controller_type_for_create(controller_type, bundle), name=name
+        )
+    return _converge_controller(controller, controller_type, properties, enable, allow_dynamic)
 
 
 def list_all_controllers(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -2390,7 +2530,7 @@ def delete_controller(controller, force=False, refresh=True, greedy=True, identi
     del_test = nipyapi.utils.wait_to_complete(
         _del_cont,
         controller.id,
-        nipyapi_max_wait=15,
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
         nipyapi_delay=nipyapi.config.short_retry_delay,
     )
     if not del_test:
@@ -2545,69 +2685,65 @@ def schedule_controller(controller, scheduled, refresh=False, greedy=True, ident
         controller.id,
         target_state,
         nipyapi_delay=nipyapi.config.short_retry_delay,
-        nipyapi_max_wait=15,
+        nipyapi_max_wait=nipyapi.config.long_max_wait,
     )
     if state_test:
         return get_controller(controller.id, "id")
     raise ValueError("Scheduling request timed out")
 
 
-def schedule_all_controllers(pg_id, scheduled, strict=False):
+def schedule_all_controllers(pg_id, scheduled, strict=False, include_ancestors=True):
     """
     Enable or Disable all Controller Services in a Process Group.
 
-    Uses NiFi's native bulk controller service activation API which handles
-    all descendant controller services automatically. Waits for all controllers
-    to reach the target state before returning.
+    Uses NiFi's bulk controller service activation, which changes the services
+    in the Process Group and its descendants, then waits for them to reach the
+    target state.
 
     Note:
-        When enabling, NiFi silently skips INVALID controllers (those with
-        validation errors) since they cannot be enabled, so the bulk operation
-        can report success while leaving some services disabled. This function
-        waits only for VALID controllers to reach ENABLED state, then checks for
-        any controllers left in a non-ENABLED state: by default it logs a
-        warning naming them; with strict=True it raises instead. When disabling,
-        all controllers are included since any controller can be disabled.
+        NiFi skips INVALID services when enabling, as they cannot be enabled,
+        and still reports success. An enable therefore waits only for VALID
+        services, then reports any service left non-ENABLED: by default as a
+        logged warning naming them, or with strict=True as a ValueError. A
+        disable waits for every service.
 
     Args:
         pg_id (str): The UUID of the Process Group
         scheduled (bool or str): True/False for ENABLED/DISABLED, or one of
             "ENABLED", "DISABLED".
-        strict (bool): When enabling, if True raise a ValueError if any
-            controller service is left in a non-ENABLED state (for example
-            because it is INVALID). When False (default) such controllers are
-            reported via a logged warning and the operation returns normally.
-            Has no effect when disabling.
+        strict (bool): When enabling, raise a ValueError if any service is left
+            non-ENABLED instead of logging a warning. Has no effect when
+            disabling.
+        include_ancestors (bool): Whether the wait and the strict check also
+            cover services inherited from ancestor Process Groups. The request
+            does not change those, so with True (default) an ancestor service
+            not already in the target state makes the wait time out. Pass False
+            to consider only the services the request changes.
 
     Returns:
         ActivateControllerServicesEntity: The result of the operation
 
     Raises:
-        ValueError: If scheduled is not a bool or valid state string, or if
-            strict is True and one or more controllers were left non-ENABLED
-            after an enable operation.
+        ValueError: If scheduled is not a bool or valid state string, if the
+            wait times out (naming the services not yet in the target state),
+            or if strict is True and a service was left non-ENABLED after an
+            enable.
 
     """
     assert isinstance(pg_id, str)
+    assert isinstance(include_ancestors, bool)
 
-    # Normalize scheduled to a state string
     target_state = nipyapi.utils.resolve_schedule_state(
         scheduled, "ENABLED", "DISABLED", ("ENABLED", "DISABLED")
     )
 
-    def _all_controllers_in_state():
-        controllers = list_all_controllers(pg_id)
-        if not controllers:
-            return True  # No controllers to wait for
-        # When enabling, only wait for VALID controllers (server skips INVALID ones)
-        # When disabling, all controllers can be disabled regardless of validation
-        if target_state == "ENABLED":
-            eligible = [c for c in controllers if c.component.validation_status == "VALID"]
-        else:
-            eligible = controllers
-        if not eligible:
-            return True  # No eligible controllers to wait for
-        return all(c.component.state == target_state for c in eligible)
+    def _pending():
+        return [
+            c
+            for c in list_all_controllers(pg_id, include_ancestors=include_ancestors)
+            if c.component.state != target_state
+            and (target_state == "DISABLED" or c.component.validation_status == "VALID")
+        ]
 
     with nipyapi.utils.rest_exceptions():
         result = nipyapi.nifi.FlowApi().activate_controller_services(
@@ -2615,20 +2751,27 @@ def schedule_all_controllers(pg_id, scheduled, strict=False):
             body=nipyapi.nifi.ActivateControllerServicesEntity(id=pg_id, state=target_state),
         )
 
-    # Wait for all controllers to reach target state
-    state_complete = nipyapi.utils.wait_to_complete(
-        _all_controllers_in_state,
-        nipyapi_delay=nipyapi.config.short_retry_delay,
-        nipyapi_max_wait=30,
-    )
-    if not state_complete:
-        raise ValueError(f"Timed out waiting for controllers to reach state {target_state}")
+    try:
+        nipyapi.utils.wait_to_complete(
+            lambda: not _pending(),
+            nipyapi_delay=nipyapi.config.short_retry_delay,
+            nipyapi_max_wait=nipyapi.config.long_max_wait,
+        )
+    except ValueError as e:
+        pending = ", ".join(
+            f"{c.component.name} (id={c.id}, state={c.component.state})" for c in _pending()
+        )
+        raise ValueError(
+            f"Timed out waiting for controllers to reach state {target_state}; "
+            f"not yet {target_state}: {pending or 'none reported'}"
+        ) from e
 
-    # When enabling, NiFi silently skips INVALID controllers, so the bulk call
-    # can succeed while leaving services disabled. Surface any that remain in a
-    # non-ENABLED state rather than returning success silently.
     if target_state == "ENABLED":
-        not_enabled = [c for c in list_all_controllers(pg_id) if c.component.state != "ENABLED"]
+        not_enabled = [
+            c
+            for c in list_all_controllers(pg_id, include_ancestors=include_ancestors)
+            if c.component.state != "ENABLED"
+        ]
         if not_enabled:
             detail = ", ".join(
                 f"{c.component.name} (id={c.id}, "
@@ -3198,11 +3341,14 @@ def verify_controller(
     """
     Verify a controller service's configuration properties are valid.
 
-    Validates that all required properties are set and property values meet
-    their defined constraints. Does NOT test actual connectivity or credentials.
-    Handles the async verification workflow: submit request, poll until
-    complete, then delete the completed request. Timeout or polling interruption
-    does not cancel the server-side operation.
+    Runs property validation, then the controller service type's own
+    verification steps. Those vary by type: some contact external systems
+    (for example a database connection pool connects), others add nothing
+    (for example JsonTreeReader). Read each step's outcome: the request-level
+    failure_reason stays None when steps fail. Handles the async verification
+    workflow: submit request, poll until complete, then delete the completed
+    request. Timeout or polling interruption does not cancel the server-side
+    operation.
 
     The controller service must be DISABLED before verification.
 
@@ -3272,9 +3418,10 @@ def verify_processor(
     """
     Verify a processor's configuration properties are valid.
 
-    Validates that all required properties are set and property values meet
-    their defined constraints. Does NOT test actual connectivity or external
-    service availability. Handles the async verification workflow: submit
+    Runs property validation, then the processor type's own verification
+    steps. Those vary by type: some contact external systems, others add
+    nothing. Read each step's outcome: the request-level failure_reason stays
+    None when steps fail. Handles the async verification workflow: submit
     request, poll until complete, then delete the completed request. Timeout or
     polling interruption does not cancel the server-side operation.
 
