@@ -2672,3 +2672,98 @@ def test_apply_parameter_provider_connect(fix_param_provider, fix_pg, fix_contex
     alias = next(item.parameter for item in live.component.parameters
                  if item.parameter.name == "home_alias")
     assert alias.sensitive is True
+
+
+def _group_under_ancestor_service(fix_pg, fix_cont, ancestor_enabled):
+    """Inner group with an enabled service of its own, under an outer group with a service."""
+    import nipyapi
+    outer = fix_pg.generate(suffix='_outer')
+    inner = fix_pg.generate(parent_pg=outer, suffix='_inner')
+    ancestor_cs = fix_cont(parent_pg=outer)
+    own_cs = fix_cont(parent_pg=inner)
+    nipyapi.canvas.schedule_controller(own_cs, True, refresh=True)
+    if ancestor_enabled:
+        nipyapi.canvas.schedule_controller(ancestor_cs, True, refresh=True)
+    return inner, ancestor_cs, own_cs
+
+
+def test_start_flow_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch):
+    """Starting a flow waits on its own services, not a disabled ancestor's."""
+    import nipyapi
+    inner, ancestor_cs, own_cs = _group_under_ancestor_service(fix_pg, fix_cont, False)
+    nipyapi.canvas.schedule_controller(own_cs, False, refresh=True)
+    monkeypatch.setattr(nipyapi.config, 'long_max_wait', 5)
+
+    assert ci.start_flow(process_group_id=inner.id)["started"] == "true"
+    assert nipyapi.canvas.get_controller(own_cs.id, 'id').component.state == 'ENABLED'
+    assert nipyapi.canvas.get_controller(ancestor_cs.id, 'id').component.state == 'DISABLED'
+    nipyapi.canvas.schedule_process_group(inner.id, False)
+
+
+def test_stop_flow_disable_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch):
+    """Stopping a flow with disable waits on its own services, not an enabled ancestor's."""
+    import nipyapi
+    inner, ancestor_cs, own_cs = _group_under_ancestor_service(fix_pg, fix_cont, True)
+    monkeypatch.setattr(nipyapi.config, 'long_max_wait', 5)
+    try:
+        result = ci.stop_flow(process_group_id=inner.id, disable_controllers=True)
+        assert result["stopped"] == "true"
+        assert nipyapi.canvas.get_controller(own_cs.id, 'id').component.state == 'DISABLED'
+        assert nipyapi.canvas.get_controller(ancestor_cs.id, 'id').component.state == 'ENABLED'
+    finally:
+        nipyapi.canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
+def test_cleanup_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch, caplog):
+    """Cleanup disables and deletes the flow without waiting on an enabled ancestor service."""
+    import nipyapi
+    inner, ancestor_cs, _own_cs = _group_under_ancestor_service(fix_pg, fix_cont, True)
+    monkeypatch.setattr(nipyapi.config, 'long_max_wait', 5)
+    try:
+        with caplog.at_level('WARNING', logger='nipyapi.ci.cleanup'):
+            assert ci.cleanup(process_group_id=inner.id)["deleted"] == "true"
+        assert "Could not disable all controllers" not in caplog.text
+        assert nipyapi.canvas.get_controller(ancestor_cs.id, 'id').component.state == 'ENABLED'
+    finally:
+        nipyapi.canvas.schedule_controller(ancestor_cs, False, refresh=True)
+
+
+def test_get_status_counts_own_services_only(fix_pg, fix_cont):
+    """A flow's status counts its own and descendant services, not an ancestor's."""
+    inner, _ancestor_cs, _own_cs = _group_under_ancestor_service(fix_pg, fix_cont, False)
+
+    result = ci.get_status(process_group_id=inner.id)
+
+    assert result["total_controllers"] == "1"
+    assert result["enabled_controllers"] == "1"
+
+
+def test_get_status_components_off_by_default(fix_pg):
+    """get_status reports counts only unless components are asked for."""
+    result = ci.get_status(process_group_id=fix_pg.generate().id)
+
+    assert "processors" not in result
+    assert "controllers" not in result
+
+
+def test_get_status_include_components(fix_pg, fix_proc, fix_cont):
+    """With include_components, each processor and service is listed with its status."""
+    import nipyapi
+    pg = fix_pg.generate()
+    proc = fix_proc.generate(parent_pg=pg)
+    cont = fix_cont(parent_pg=pg)
+
+    result = ci.get_status(process_group_id=pg.id, include_components="true")
+
+    [p] = result["processors"]
+    assert p["id"] == proc.id
+    assert p["name"] == proc.component.name
+    assert p["type"] == proc.component.type
+    assert p["status"] == nipyapi.canvas.get_processor(proc.id, 'id').status.run_status
+    assert p["validation_status"] == proc.component.validation_status
+    assert isinstance(p["validation_errors"], list)
+    [c] = result["controllers"]
+    assert c["id"] == cont.id
+    assert c["status"] == "DISABLED"
+    assert len(result["processors"]) == int(result["total_processors"])
+    assert len(result["controllers"]) == int(result["total_controllers"])

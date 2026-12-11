@@ -90,7 +90,7 @@ def get_bulletin_board(pg_id=None, source_name=None, message=None, limit=None, d
 
             Each bulletin has these fields:
                 - id (int): Unique bulletin identifier
-                - level (str): Severity - 'INFO', 'WARN', or 'ERROR'
+                - level (str): Severity - 'INFO', 'WARNING', or 'ERROR'
                 - message (str): Human-readable description
                 - category (str): Bulletin category
                 - source_id (str): ID of the component that generated it
@@ -458,7 +458,7 @@ def clear_all_bulletins(pg_id=None, before=None):
 
     # Clear controller services separately (not included in PG clear)
     try:
-        for cs in nipyapi.canvas.list_all_controllers(pg_id, True):
+        for cs in nipyapi.canvas.list_all_controllers(pg_id, True, include_ancestors=False):
             try:
                 cs_result = clear_controller_service_bulletins(cs.id, before=ts)
                 total_cleared += cs_result.bulletins_cleared

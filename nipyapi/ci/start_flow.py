@@ -48,7 +48,9 @@ def start_flow(
     # Enable controllers first
     if enable_controllers:
         log.debug("Enabling controller services...")
-        nipyapi.canvas.schedule_all_controllers(process_group_id, scheduled=True)
+        nipyapi.canvas.schedule_all_controllers(
+            process_group_id, scheduled=True, include_ancestors=False
+        )
 
     # Start processors
     log.debug("Starting processors...")

@@ -33,10 +33,15 @@ History
 - **utils.needs_property_write**: reports whether writing the requested properties would change a component; a requested sensitive property always counts.
 - **utils.wait_for_request**: new ``request_attr`` and ``complete_attr`` arguments name the request and completion fields.
 - **ci.list_flows**: each process group now reports ``registry_id``, ``bucket_id``, ``flow_id``, ``running_count`` and ``stopped_count``.
+- **ci.get_status**: new ``include_components`` argument (env ``NIFI_INCLUDE_COMPONENTS``) adds ``processors`` and ``controllers``, one dict per component with ``id``, ``name``, ``type``, ``status`` (processor run status or service state), ``validation_status`` and ``validation_errors``. They are the components behind the counts, so callers can filter for the ones they need.
 
 **Bug Fixes**
 
 - **delete_process_group(force=True)**: after stopping the group, the force path disabled its services by waiting on every service the group can see, including those inherited from ancestor groups, which the request does not change. An enabled ancestor service, such as a shared root service, made the delete time out before NiFi was asked again. It now waits only on the group's own and descendant services.
+- **ci.start_flow, ci.stop_flow(disable_controllers=True), ci.cleanup**: the same wait on ancestor services. A disabled ancestor service made ``start_flow`` time out, an enabled one made ``stop_flow`` time out, and ``cleanup`` waited the full timeout and logged a warning before deleting. They now wait only on the group's own and descendant services.
+- **ci.get_status**: the controller counts included services inherited from ancestor groups, so a flow counted its parent's services as its own. It now counts the group's own and descendant services, as ``ci.verify_config`` does.
+- **clear_all_bulletins**: clearing a group's bulletins also cleared the bulletins of services in its ancestor groups. It now clears only the group's own and descendant services.
+- **get_bulletin_board docstring**: the warning level is ``WARNING``, not ``WARN``.
 - **get_parameter_ownership_map**: when a name was defined in a context and in a context it inherits, the map named the last inherited definition as the owner. It now names the definition NiFi resolves the value from: the context itself, then inherited contexts in order. Callers that write to the owning context could otherwise update a shared inherited context.
 - **revert_flow_ver**: with ``wait=True`` it returned as soon as the version state was no longer locally modified. A group with no local changes reads ``UP_TO_DATE`` from the start, so it returned while NiFi was still applying the revert, and a version change made straight after failed with a stale revision. It now waits for the revert request to complete before checking the state.
 - **clear_process_group_bulletins**: NiFi's "nothing to clear" refusal was accepted only as ``400``; a cluster can report it with another 4xx status, which raised instead of returning ``None``. The docs no longer tie stale revisions and state conflicts to specific statuses.

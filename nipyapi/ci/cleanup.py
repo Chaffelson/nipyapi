@@ -138,7 +138,9 @@ def cleanup(
     if disable_controllers:
         log.debug("Disabling controller services...")
         try:
-            nipyapi.canvas.schedule_all_controllers(process_group_id, scheduled=False)
+            nipyapi.canvas.schedule_all_controllers(
+                process_group_id, scheduled=False, include_ancestors=False
+            )
             log.info("Disabled controller services in: %s", pg_name)
         except Exception as e:
             log.warning("Could not disable all controllers: %s", e)
