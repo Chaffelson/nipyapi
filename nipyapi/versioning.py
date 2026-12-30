@@ -799,8 +799,14 @@ def deploy_git_registry_flow(
     return pg
 
 
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def update_git_flow_ver(
-    process_group, target_version=None, branch=None, greedy=True, identifier_type="auto"
+    process_group,
+    target_version=None,
+    branch=None,
+    greedy=True,
+    identifier_type="auto",
+    revert_local_changes=False,
 ):
     """
     Changes a Git-registry versioned flow to the specified version.
@@ -818,6 +824,10 @@ def update_git_flow_ver(
         greedy (bool): For name lookup, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifier:
             "auto" (default) detects UUID vs name, "id" or "name" to force.
+        revert_local_changes (bool): If True, and the version will change, first
+            revert local changes, which NiFi requires before changing the version
+            of a locally modified flow. A flow already at the target version
+            keeps its local changes (default: False, nothing is reverted).
 
     Returns:
         VersionedFlowUpdateRequestEntity: The completed update request with
@@ -914,6 +924,11 @@ def update_git_flow_ver(
             # Return a mock response indicating no change needed
             # We still return the current state for consistency
             return nipyapi.nifi.VersionsApi().get_version_information(process_group.id)
+
+        if revert_local_changes and "LOCALLY_MODIFIED" in str(current_vci.state or ""):
+            log.info("Reverting local changes before changing version")
+            revert_flow_ver(process_group.id, wait=True, identifier_type="id")
+            vci = get_version_info(process_group)
 
         # Initiate the version update
         u_init = nipyapi.nifi.VersionsApi().initiate_version_control_update(

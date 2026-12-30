@@ -13,13 +13,15 @@ from .resolve_git_ref import resolve_git_ref
 log = logging.getLogger(__name__)
 
 
-def change_flow_version(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments,too-many-locals
+def change_flow_version(
     process_group_id: Optional[str] = None,
     target_version: Optional[str] = None,
     branch: Optional[str] = None,
     token: Optional[str] = None,
     repo: Optional[str] = None,
     provider: Optional[str] = None,
+    revert_local_changes: Optional[bool] = None,
 ) -> dict:
     """
     Change the version of a deployed flow.
@@ -32,6 +34,9 @@ def change_flow_version(  # pylint: disable=too-many-arguments,too-many-position
         token: Git token for resolving tags. Env: GH_REGISTRY_TOKEN or GL_REGISTRY_TOKEN
         repo: Repository in owner/repo format. Env: NIFI_REGISTRY_REPO
         provider: Git provider (github/gitlab). Env: NIFI_REGISTRY_PROVIDER
+        revert_local_changes: Revert local changes first when the version will
+            change; a flow already at the target keeps them.
+            Env: NIFI_REVERT_LOCAL_CHANGES (default: false)
 
     Returns:
         dict with previous_version, new_version, version_state
@@ -87,6 +92,11 @@ def change_flow_version(  # pylint: disable=too-many-arguments,too-many-position
         process_group=process_group,
         target_version=resolved_version,
         branch=branch,
+        revert_local_changes=(
+            nipyapi.utils.getenv_bool("NIFI_REVERT_LOCAL_CHANGES", default=False)
+            if revert_local_changes is None
+            else nipyapi.utils.parse_bool(revert_local_changes, default=False)
+        ),
     )
 
     # Get updated version info

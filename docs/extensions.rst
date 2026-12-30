@@ -76,13 +76,15 @@ Or via CLI:
 
 .. code-block:: shell
 
-    nipyapi ci upload_nar --nar_file /path/to/my-processor.nar
+    nipyapi ci upload_nar --file_path /path/to/my-processor.nar --skip_existing
 
 The function returns only after the NAR is fully installed and ready to deploy components from.
 
 Re-uploading an installed coordinate replaces the NAR and reloads the components
 using it. Pass ``skip_existing=True`` to return the installed NAR instead when
-its coordinate and SHA-256 digest match.
+its coordinate and SHA-256 digest match. ``get_installed_nar(file_bytes)`` makes
+the same check without uploading, and ``ci.upload_nar`` reports ``uploaded`` so
+a pipeline on a shared runtime can remove only the NARs it installed.
 
 ``read_nar_coordinate()`` reads a NAR's coordinate from its manifest without
 uploading it, for example to look it up with ``get_nar_by_coordinate()`` first.
@@ -497,6 +499,8 @@ Extensions Module Functions
      - Find NAR by Maven coordinates
    * - ``upload_nar(file_path, timeout=120, skip_existing=False)``
      - Upload NAR and wait for installation
+   * - ``get_installed_nar(file_bytes)``
+     - Installed NAR matching a NAR file's coordinate and digest, or None
    * - ``read_nar_coordinate(file_path)``
      - Read a NAR's Maven coordinate from its manifest
    * - ``download_nar(identifier, file_path)``
@@ -527,8 +531,8 @@ Available via ``nipyapi ci`` CLI:
      - Description
    * - ``nipyapi ci list_nars``
      - List all installed NARs (JSON output)
-   * - ``nipyapi ci upload_nar --nar_file <path>``
-     - Upload and install a NAR
+   * - ``nipyapi ci upload_nar --file_path <path> [--skip_existing]``
+     - Upload and install a NAR; ``uploaded`` reports whether it was installed by this call
    * - ``nipyapi ci delete_nar --identifier <id>``
      - Delete a NAR by identifier
    * - ``nipyapi ci delete_nar --group_id <g> --artifact_id <a> --version <v>``

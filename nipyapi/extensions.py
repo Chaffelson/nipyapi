@@ -213,6 +213,37 @@ def read_nar_coordinate(file_path=None, file_bytes=None):
     return {name: fields[field] for name, field in names.items()}
 
 
+def get_installed_nar(file_bytes):
+    """
+    Return the installed NAR that matches a NAR file, or None.
+
+    A match has the file's Maven coordinate and SHA-256 digest, and has
+    finished installing. A NAR with the coordinate but other content, or one
+    that failed or is still installing, is not a match.
+
+    Args:
+        file_bytes (bytes): NAR file contents
+
+    Returns:
+        :class:`~nipyapi.nifi.models.NarSummaryDTO` or None
+
+    Raises:
+        ValueError: If the manifest lacks a coordinate field
+        KeyError: If the file has no ``META-INF/MANIFEST.MF``
+        zipfile.BadZipFile: If the input is not a zip archive
+    """
+    coord = read_nar_coordinate(file_bytes=file_bytes)
+    existing = get_nar_by_coordinate(coord["group"], coord["artifact"], coord["version"])
+    if (
+        existing
+        and str(existing.state or "").upper() == "INSTALLED"
+        and existing.install_complete
+        and existing.digest == hashlib.sha256(file_bytes).hexdigest()
+    ):
+        return existing
+    return None
+
+
 def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120, skip_existing=False):
     """
     Upload a NAR file to NiFi and wait for installation to complete.
@@ -267,14 +298,8 @@ def upload_nar(file_path=None, file_bytes=None, filename=None, timeout=120, skip
         raise ValueError("filename is required when using file_bytes")
 
     if skip_existing:
-        coord = read_nar_coordinate(file_bytes=file_bytes)
-        existing = get_nar_by_coordinate(coord["group"], coord["artifact"], coord["version"])
-        if (
-            existing
-            and str(existing.state or "").upper() == "INSTALLED"
-            and existing.install_complete
-            and existing.digest == hashlib.sha256(file_bytes).hexdigest()
-        ):
+        existing = get_installed_nar(file_bytes)
+        if existing:
             log.info("NAR already installed with same digest: %s", existing.identifier)
             return existing
 

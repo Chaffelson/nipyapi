@@ -283,6 +283,20 @@ class TestUploadNarSkipExisting:
         finally:
             nipyapi.extensions.delete_nar(nar.identifier, force=True)
 
+    def test_ci_upload_nar_reports_uploaded(self, fix_test_nar):
+        """ci.upload_nar with skip_existing says whether this call installed the NAR."""
+        nar_path = fix_test_nar(version="0.0.1")
+        first = nipyapi.ci.upload_nar(file_path=nar_path, skip_existing=True)
+        try:
+            assert first["uploaded"] == "true"
+            again = nipyapi.ci.upload_nar(file_path=nar_path, skip_existing=True)
+            assert again["uploaded"] == "false"
+            assert again["identifier"] == first["identifier"]
+            with open(nar_path, "rb") as f:
+                assert nipyapi.extensions.get_installed_nar(f.read()).identifier == first["identifier"]
+        finally:
+            nipyapi.extensions.delete_nar(first["identifier"], force=True)
+
 
 class TestNarWithNoProcessors:
     """Tests for NAR files that upload but contain no valid processors."""

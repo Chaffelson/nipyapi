@@ -629,6 +629,30 @@ def test_update_git_flow_ver_unversioned_pg(fix_pg):
     assert 'not under version control' in str(exc_info.value).lower()
 
 
+def test_update_git_flow_ver_revert_local_changes(fix_deployed_git_flow):
+    """revert_local_changes reverts only when the version changes; a current flow keeps its changes."""
+    pg = fix_deployed_git_flow.pg
+    proc_type = canvas.get_processor_type('GenerateFlowFile')
+    canvas.create_processor(
+        parent_pg=pg, processor=proc_type, location=(100, 100), name=conftest.test_basename + '_local_mod'
+    )
+    vci = versioning.get_version_info(pg).version_control_information
+    assert 'LOCALLY_MODIFIED' in vci.state
+
+    # Already at the target: no revert, the local change stays
+    versioning.update_git_flow_ver(pg, vci.version, revert_local_changes=True)
+    assert 'LOCALLY_MODIFIED' in versioning.get_version_info(pg).version_control_information.state
+
+    # A different target: reverted, then changed
+    v1_version = conftest.get_git_registry_version_v1()
+    target = v1_version if vci.version == fix_deployed_git_flow.latest_version \
+        else fix_deployed_git_flow.latest_version
+    versioning.update_git_flow_ver(pg, target, revert_local_changes=True)
+    after = versioning.get_version_info(pg).version_control_information
+    assert after.version == target
+    assert 'LOCALLY_MODIFIED' not in after.state
+
+
 def test_update_git_flow_ver_locally_modified_requires_revert(fix_deployed_git_flow):
     """Test that version change requires revert when PG has local modifications.
 
