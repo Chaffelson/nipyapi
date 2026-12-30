@@ -241,7 +241,12 @@ Parameter                      Description                                   Env
 configure_params
 ----------------
 
-Configure parameters on a process group's parameter context.
+Configure parameters in a process group's own parameter context.
+
+Values are written in the process group's own context, so they take precedence over any inherited
+definition of the same name. Parameters keep their sensitivity and description, a new parameter is
+sensitive when an inherited one of the same name is, and ``null`` clears a value. Values already set
+are not rewritten; sensitive values cannot be read back, so they are always written.
 
 .. code-block:: console
 
@@ -258,10 +263,10 @@ Parameter                      Description                                   Env
 ``--parameters``               JSON string of parameter name-value pairs     ``NIFI_PARAMETERS``
 =============================  ============================================  ================================
 
-**Returns:** ``parameters_updated``, ``parameters_count``, ``context_name``
+**Returns:** ``parameters_updated``, ``parameters_count``, ``parameters_unchanged``, ``context_name``
 
-**Note:** This function only updates parameters in the directly attached parameter context.
-If your flow uses parameter context inheritance, use ``configure_inherited_params`` instead.
+**Note:** This function writes only to the directly attached parameter context, overriding inherited
+values. To change a value where it is defined, use ``configure_inherited_params`` instead.
 
 configure_inherited_params
 --------------------------
@@ -269,8 +274,10 @@ configure_inherited_params
 Configure parameters across an inheritance hierarchy, routing each parameter to its owning context.
 
 This function is **inheritance-aware**: it determines which parameter context owns each parameter
-and updates it in the correct context, preventing accidental shadowing. It also supports dry-run
-mode to preview changes before applying them.
+and updates it in its owner, the context NiFi resolves it from. Values already set are not
+rewritten, sensitive values are always written, and each context gets one update. If any parameter
+is not found, nothing is written. It also supports dry-run mode to preview changes before applying
+them.
 
 .. code-block:: console
 
@@ -299,17 +306,19 @@ Parameter                      Description                                      
 **Returns:**
 
 - ``dry_run``: Whether this was a dry run
-- ``plan``: Summary of planned/executed updates (e.g., ``Param1→Context1 | Param2→Context2``)
-- ``parameters_updated``: Count of parameters updated (0 if dry run)
-- ``contexts_modified``: Count of contexts modified (0 if dry run)
+- ``plan``: The parameters to write and their contexts (e.g., ``Param1→Context1 | Param2→Context2``)
+- ``parameters_updated``: Count of parameters updated (0 if dry run or on errors)
+- ``parameters_unchanged``: Count of parameters already at the desired value
+- ``contexts_modified``: Count of contexts modified (0 if dry run or on errors)
 - ``warnings``: Any warnings (e.g., asset replacement)
 - ``errors``: Any errors (e.g., parameter not found)
 
 **When to use this vs configure_params:**
 
-- Use ``configure_params`` for simple flows with a single parameter context
-- Use ``configure_inherited_params`` when your flow has inherited parameter contexts (common with
-  connectors that separate source, destination, and flow-specific parameters)
+- Use ``configure_params`` to set values for one process group only, overriding inherited ones
+- Use ``configure_inherited_params`` to change values where they are defined, including in
+  inherited parameter contexts (common with connectors that separate source, destination, and
+  flow-specific parameters)
 
 change_flow_version
 -------------------
@@ -564,13 +573,19 @@ Purge queued FlowFiles from a process group.
 upload_asset
 ------------
 
-Upload an asset file to a process group.
+Upload an asset file to a process group's parameter context, optionally binding a parameter to it.
+
+An asset already in the context with the same name and its content is reused. With
+``--param_name``, the asset is uploaded to and bound in the context that defines the parameter, and
+the binding is skipped when already in place. URL downloads must use http or https, and are bounded
+by ``config.long_max_wait`` and ``config.asset_download_max_bytes``.
 
 .. code-block:: console
 
     nipyapi ci upload_asset --process_group_id PG_ID --file_path /path/to/asset.jar
 
-**Returns:** ``uploaded``, ``asset_id``, ``asset_name``
+**Returns:** ``uploaded``, ``asset_id``, ``asset_name``, ``asset_digest``, ``context_id``,
+``context_name``, ``parameter_updated``
 
 apply_parameter_provider
 ------------------------

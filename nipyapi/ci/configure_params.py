@@ -16,7 +16,18 @@ def configure_params(
     parameters: Optional[Union[str, Dict[str, Any]]] = None,
 ) -> dict:
     """
-    Configure parameters on a process group's parameter context.
+    Configure parameters on a process group's own parameter context.
+
+    Values are written in the process group's own context, so they take
+    precedence over any inherited definition of the same name. Use
+    ``configure_inherited_params`` to write to the context that defines each
+    parameter instead.
+
+    Parameters already at the desired value are left alone; sensitive values
+    cannot be read back, so they are always written. Written parameters keep
+    their sensitivity and description, a new parameter is sensitive if an
+    inherited one of the same name is, and None clears a value. All changes
+    are sent as one update.
 
     Args:
         process_group_id: ID of the process group. Env: NIFI_PROCESS_GROUP_ID
@@ -24,7 +35,8 @@ def configure_params(
                    Env: NIFI_PARAMETERS
 
     Returns:
-        dict with parameters_updated, parameters_count, context_name
+        dict with parameters_updated, parameters_count, parameters_unchanged,
+        context_name
 
     Raises:
         ValueError: Missing required parameters or invalid JSON
@@ -41,47 +53,28 @@ def configure_params(
 
     log.info("Configuring %d parameter(s) on %s", len(parameters), process_group_id)
 
-    # Get process group
     pg = nipyapi.canvas.get_process_group(process_group_id, identifier_type="id")
     if not pg:
         raise ValueError(f"Process group not found: {process_group_id}")
 
-    log.debug("Found process group: %s", pg.component.name)
-
-    # Check for parameter context
     if not pg.component.parameter_context:
         raise ValueError(
             f"Process group '{pg.component.name}' has no parameter context. "
             "Attach a parameter context before configuring parameters."
         )
 
-    ctx_ref = pg.component.parameter_context
-    ctx_name = ctx_ref.component.name
-    log.debug("Parameter context: %s", ctx_name)
+    plan = nipyapi.parameters.plan_parameter_changes(
+        pg.component.parameter_context.id,
+        target_values={k: None if v is None else str(v) for k, v in parameters.items()},
+    )
+    nipyapi.parameters.apply_parameter_changes(plan)
 
-    # Get full context
-    ctx = nipyapi.parameters.get_parameter_context(ctx_ref.id, identifier_type="id")
-
-    # Prepare parameters
-    prepared_params = []
-    for param_name, param_value in parameters.items():
-        param = nipyapi.parameters.prepare_parameter(
-            name=param_name,
-            value=str(param_value),
-            sensitive=False,
-        )
-        prepared_params.append(param)
-        log.debug("Setting %s = %s", param_name, param_value)
-
-    # Apply parameters
-    ctx.component.parameters = prepared_params
-    nipyapi.parameters.update_parameter_context(ctx)
-
-    updated_params = list(parameters.keys())
-    log.info("Updated %d parameter(s): %s", len(updated_params), ", ".join(updated_params))
+    updated = [e["parameter"] for e in plan["entries"] if e["action"] != "UNCHANGED"]
+    log.info("Updated %d parameter(s): %s", len(updated), ", ".join(updated))
 
     return {
-        "parameters_updated": ",".join(updated_params),
-        "parameters_count": str(len(updated_params)),
-        "context_name": ctx_name,
+        "parameters_updated": ",".join(updated),
+        "parameters_count": str(len(updated)),
+        "parameters_unchanged": str(len(plan["entries"]) - len(updated)),
+        "context_name": plan["context_name"],
     }

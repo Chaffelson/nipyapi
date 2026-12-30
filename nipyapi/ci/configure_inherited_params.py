@@ -9,7 +9,7 @@ import nipyapi
 log = logging.getLogger(__name__)
 
 
-# pylint: disable=too-many-locals,too-many-branches,too-many-statements
+# pylint: disable=too-many-locals,too-many-branches
 def configure_inherited_params(
     process_group_id: Optional[str] = None,
     parameters: Optional[Union[str, Dict[str, Any]]] = None,
@@ -21,7 +21,11 @@ def configure_inherited_params(
     Configure parameters in their owning contexts within an inheritance hierarchy.
 
     This function determines which parameter context owns each parameter and
-    updates it in the correct context, preventing accidental shadowing.
+    updates it in its owner, the context NiFi resolves it from, so the change
+    is not hidden by a new parameter in the process group's own context.
+    Parameters already at the desired value are left alone; sensitive values
+    cannot be read back, so they are always written. All changes to a context
+    are sent as one update. If any parameter is not found, nothing is written.
 
     Args:
         process_group_id: ID of the process group. Env: NIFI_PROCESS_GROUP_ID
@@ -35,8 +39,8 @@ def configure_inherited_params(
                        exist in inherited contexts. Env: NIFI_ALLOW_OVERRIDE (default: false)
 
     Returns:
-        dict with keys: dry_run, plan, parameters_updated, contexts_modified,
-        warnings, and errors.
+        dict with keys: dry_run, plan, parameters_updated, parameters_unchanged,
+        contexts_modified, warnings, and errors.
 
     Raises:
         ValueError: Missing required parameters or invalid JSON
@@ -116,118 +120,37 @@ def configure_inherited_params(
         )
 
     ctx_id = pg.component.parameter_context.id
-    ctx_name = pg.component.parameter_context.component.name
 
-    # Build ownership map
-    ownership = nipyapi.parameters.get_parameter_ownership_map(ctx_id)
+    owner_values, target_values = parameters, {}
+    if allow_override:
+        known = nipyapi.parameters.get_parameter_ownership_map(ctx_id)
+        owner_values = {k: v for k, v in parameters.items() if k in known}
+        target_values = {k: v for k, v in parameters.items() if k not in known}
 
-    # Plan the updates
-    plan = []
-    warnings = []
-    errors = []
-    updates_by_context = {}  # context_id -> list of (param_name, value, sensitive)
+    plan = nipyapi.parameters.plan_parameter_changes(
+        ctx_id, owner_values=owner_values, target_values=target_values
+    )
+    changed = [e for e in plan["entries"] if e["action"] != "UNCHANGED"]
 
-    for param_name, param_value in parameters.items():
-        if param_name not in ownership:
-            if allow_override:
-                # Create at top level
-                plan.append(
-                    {
-                        "parameter": param_name,
-                        "context": ctx_name,
-                        "context_id": ctx_id,
-                        "sensitive": "false",
-                        "action": "CREATE (override)",
-                        "new_value": _mask_value(param_value),
-                    }
-                )
-                if ctx_id not in updates_by_context:
-                    updates_by_context[ctx_id] = []
-                updates_by_context[ctx_id].append((param_name, param_value, False, None))
-            else:
-                errors.append(
-                    f"Parameter '{param_name}' not found in any context. "
-                    f"Use --allow_override to create it."
-                )
-            continue
+    modified = []
+    if not dry_run and not plan["errors"]:
+        modified = nipyapi.parameters.apply_parameter_changes(plan)
 
-        owner = ownership[param_name]
-
-        # Check for asset warning
-        if owner["has_asset"]:
-            warnings.append(
-                f"Parameter '{param_name}' currently has asset '{owner['asset_name']}' mapped. "
-                f"Setting a value will replace the asset reference."
-            )
-
-        plan.append(
-            {
-                "parameter": param_name,
-                "context": owner["context_name"],
-                "context_id": owner["context_id"],
-                "sensitive": str(owner["sensitive"]).lower(),
-                "action": "UPDATE",
-                "new_value": "********" if owner["sensitive"] else _mask_value(param_value),
-            }
-        )
-
-        if owner["context_id"] not in updates_by_context:
-            updates_by_context[owner["context_id"]] = []
-        updates_by_context[owner["context_id"]].append(
-            (param_name, param_value, owner["sensitive"], owner["description"])
-        )
-
-    # Execute if not dry run - batch all parameters per context to avoid
-    # multiple disable/enable cycles. Each update_parameter_context call
-    # triggers a full cycle (stop processors -> disable controllers -> update
-    # -> re-enable -> restart), so we must batch all params for a context.
-    if not dry_run and not errors:
-        for target_ctx_id, param_updates in updates_by_context.items():
-            log.info(
-                "Updating %d parameter(s) in context %s",
-                len(param_updates),
-                target_ctx_id,
-            )
-
-            # Get current context for revision info
-            ctx = nipyapi.parameters.get_parameter_context(target_ctx_id, identifier_type="id")
-            if ctx is None:
-                errors.append(f"Parameter context not found: {target_ctx_id}")
-                continue
-
-            # Build parameter entities from planning data
-            param_entities = [
-                nipyapi.parameters.prepare_parameter(
-                    name=name, value=value, description=desc, sensitive=sens
-                )
-                for name, value, sens, desc in param_updates
-            ]
-
-            # Update all parameters in one batch
-            ctx.component.parameters = param_entities
-            nipyapi.parameters.update_parameter_context(ctx)
-
-    # Build result
+    written = not dry_run and not plan["errors"]
     result = {
         "dry_run": str(dry_run).lower(),
-        "parameters_updated": str(len(plan) - len(errors)) if not dry_run else "0",
-        "contexts_modified": str(len(updates_by_context)) if not dry_run else "0",
-        "plan": " | ".join(f"{p['parameter']}→{p['context']}" for p in plan),
+        "parameters_updated": str(len(changed)) if written else "0",
+        "parameters_unchanged": str(len(plan["entries"]) - len(changed)),
+        "contexts_modified": str(len(modified)),
+        "plan": " | ".join(f"{e['parameter']}→{e['context']}" for e in changed),
     }
 
-    if warnings:
-        result["warnings"] = " | ".join(warnings)
-    if errors:
-        result["errors"] = " | ".join(errors)
+    if plan["warnings"]:
+        result["warnings"] = " | ".join(plan["warnings"])
+    if plan["errors"]:
+        result["errors"] = " | ".join(
+            e + (". Use --allow_override to create it." if "not found" in e else "")
+            for e in plan["errors"]
+        )
 
     return result
-
-
-def _mask_value(value: str, max_len: int = 20) -> str:
-    """Mask long values for display."""
-    if value is None:
-        return "<empty>"
-    value_str = str(value)
-    if len(value_str) > max_len:
-        return value_str[:max_len] + "..."
-    return value_str

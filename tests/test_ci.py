@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 import pytest
 from unittest.mock import patch, MagicMock
 
+import nipyapi
 from nipyapi import ci
 
 
@@ -15,38 +16,6 @@ from nipyapi import ci
 
 # Note: Tests for parse_bool and getenv_bool are in test_utils.py::TestParseBool
 # and test_utils.py::TestGetenvBool respectively.
-
-
-class TestMaskValue:
-    """Test _mask_value utility function."""
-
-    def test_mask_short_value(self):
-        """Test short values are not masked."""
-        from nipyapi.ci.configure_inherited_params import _mask_value
-
-        assert _mask_value("short") == "short"
-        assert _mask_value("exactly20chars1234") == "exactly20chars1234"
-
-    def test_mask_long_value(self):
-        """Test long values are truncated with ellipsis."""
-        from nipyapi.ci.configure_inherited_params import _mask_value
-
-        result = _mask_value("this is a very long value that should be truncated")
-        assert result == "this is a very long ..."
-        assert len(result) == 23  # 20 + 3 for "..."
-
-    def test_mask_none_value(self):
-        """Test None values show as <empty>."""
-        from nipyapi.ci.configure_inherited_params import _mask_value
-
-        assert _mask_value(None) == "<empty>"
-
-    def test_mask_custom_length(self):
-        """Test custom max_len parameter."""
-        from nipyapi.ci.configure_inherited_params import _mask_value
-
-        result = _mask_value("hello world", max_len=5)
-        assert result == "hello..."
 
 
 class TestEnsureRegistryValidation:
@@ -540,6 +509,24 @@ def test_start_flow(fix_pg):
     assert isinstance(result, dict)
     assert result["started"] == "true"
     assert result["process_group_name"] == pg.component.name
+
+
+def test_start_flow_strict(fix_pg, fix_cont, monkeypatch):
+    """strict raises when a service does not enable, before starting processors; the default does not."""
+    pg = fix_pg.generate()
+    fix_cont(parent_pg=pg, kind='StandardSSLContextService')  # INVALID: cannot be enabled
+    scheduled = []
+    real_schedule = nipyapi.canvas.schedule_process_group
+    monkeypatch.setattr(nipyapi.canvas, "schedule_process_group",
+                        lambda *args, **kwargs: scheduled.append(args) or real_schedule(*args, **kwargs))
+
+    with pytest.raises(ValueError):
+        ci.start_flow(process_group_id=pg.id, strict=True)
+    assert scheduled == []
+
+    assert ci.start_flow(process_group_id=pg.id)["started"] == "true"
+    assert len(scheduled) == 1
+    nipyapi.canvas.schedule_all_controllers(pg.id, False)
 
 
 def test_start_flow_missing_pg_id():
@@ -1352,6 +1339,166 @@ def test_upload_asset_with_param_link(fix_context, tmp_path):
     # Clean up
     nipyapi.parameters.delete_parameter_from_context(updated_ctx, "JDBC Driver")
     nipyapi.parameters.delete_asset(ctx.id, result["asset_id"])
+
+
+def _inherited_pg(fix_pg, fix_context, suffix):
+    """A PG whose own context inherits one holding Owned='a' and a sensitive Secret."""
+    import nipyapi
+    from tests import conftest
+
+    child = fix_context.generate(name=conftest.test_parameter_context_name + "_ci_child" + suffix)
+    child.component.parameters = [
+        nipyapi.parameters.prepare_parameter("Owned", "a", description="kept"),
+        nipyapi.parameters.prepare_parameter("Secret", "s", sensitive=True),
+    ]
+    nipyapi.parameters.update_parameter_context(child)
+    own = nipyapi.parameters.create_parameter_context(
+        name=conftest.test_parameter_context_name + "_ci_own" + suffix,
+        inherited_contexts=[child],
+    )
+    pg = fix_pg.generate()
+    nipyapi.parameters.assign_context_to_process_group(pg, own.id)
+    return pg, own, child
+
+
+def _live_param(ctx_id, name):
+    import nipyapi
+
+    ctx = nipyapi.parameters.get_parameter_context(ctx_id, identifier_type="id")
+    return next(
+        (p.parameter for p in ctx.component.parameters or [] if p.parameter.name == name), None
+    )
+
+
+def test_configure_params_overrides_with_inherited_sensitivity(fix_pg, fix_context):
+    """configure_params writes the PG's own context and keeps sensitivity."""
+    pg, own, child = _inherited_pg(fix_pg, fix_context, "_cp")
+
+    result = ci.configure_params(
+        process_group_id=pg.id, parameters={"Owned": "b", "Secret": "t", "Count": 3}
+    )
+
+    assert result["parameters_count"] == "3"
+    assert _live_param(own.id, "Owned").value == "b"
+    assert _live_param(own.id, "Secret").sensitive
+    assert _live_param(own.id, "Count").value == "3"
+    assert _live_param(child.id, "Owned").value == "a"
+
+
+def test_configure_params_skips_unchanged_and_clears(fix_pg, fix_context):
+    """A repeat run writes only sensitive values; None clears a value."""
+    pg, own, _child = _inherited_pg(fix_pg, fix_context, "_cp2")
+    ci.configure_params(process_group_id=pg.id, parameters={"Owned": "b", "Secret": "t"})
+
+    again = ci.configure_params(process_group_id=pg.id, parameters={"Owned": "b", "Secret": "t"})
+    assert again["parameters_updated"] == "Secret"
+    assert again["parameters_unchanged"] == "1"
+
+    ci.configure_params(process_group_id=pg.id, parameters={"Owned": None})
+    assert _live_param(own.id, "Owned").value is None
+
+
+def test_configure_inherited_params_skips_unchanged(fix_pg, fix_context):
+    """Values already at the desired value are not written."""
+    pg, _own, child = _inherited_pg(fix_pg, fix_context, "_cip")
+
+    result = ci.configure_inherited_params(
+        process_group_id=pg.id, parameters={"Owned": "a", "Secret": "s"}
+    )
+
+    assert result["parameters_updated"] == "1"
+    assert result["parameters_unchanged"] == "1"
+    assert result["plan"] == f"Secret→{child.component.name}"
+    assert _live_param(child.id, "Owned").description == "kept"
+
+
+def test_upload_asset_binds_in_owner_and_skips_repeat(fix_pg, fix_context, tmp_path):
+    """The asset goes to the context defining the parameter; a repeat run does nothing."""
+    pg, own, child = _inherited_pg(fix_pg, fix_context, "_ua")
+    driver = tmp_path / "owner-driver.jar"
+    driver.write_bytes(b"driver")
+
+    first = ci.upload_asset(process_group_id=pg.id, file_path=str(driver), param_name="Owned")
+    assert first["context_id"] == child.id
+    assert first["uploaded"] == "true"
+    assert first["parameter_updated"] == "true"
+    bound = _live_param(child.id, "Owned")
+    assert bound.referenced_assets[0].id == first["asset_id"]
+    assert bound.description == "kept"
+    assert _live_param(own.id, "Owned") is None
+
+    again = ci.upload_asset(process_group_id=pg.id, file_path=str(driver), param_name="Owned")
+    assert again["asset_id"] == first["asset_id"]
+    assert again["uploaded"] == "false"
+    assert again["parameter_updated"] == "false"
+
+
+def test_upload_asset_reuploads_same_name_asset_missing_content(fix_context, tmp_path):
+    """A same-named asset whose content NiFi reports missing is uploaded again, not reused."""
+    ctx = fix_context.generate()
+    driver = tmp_path / "driver.jar"
+    driver.write_bytes(b"driver")
+    first = ci.upload_asset(context_id=ctx.id, file_path=str(driver))
+    stale = [dict(a, missing_content=True) for a in nipyapi.parameters.list_assets(ctx.id)]
+
+    with patch.object(nipyapi.parameters, "list_assets", return_value=stale):
+        again = ci.upload_asset(context_id=ctx.id, file_path=str(driver))
+
+    assert first["uploaded"] == "true"
+    assert again["uploaded"] == "true"
+    assert again["asset_name"] == "driver.jar"
+    for asset_id in {first["asset_id"], again["asset_id"]}:
+        nipyapi.parameters.delete_asset(ctx.id, asset_id)
+
+
+def test_upload_asset_rejects_non_http_url(fix_context):
+    """Only http and https URLs are downloaded."""
+    ctx = fix_context.generate()
+    with pytest.raises(ValueError, match="must use http or https"):
+        ci.upload_asset(context_id=ctx.id, url="file:///etc/hosts")
+
+
+def test_upload_asset_download_size_limit(fix_context):
+    """A download larger than the configured limit is refused."""
+    import nipyapi
+
+    ctx = fix_context.generate()
+    response = MagicMock()
+    response.headers = {}
+    response.iter_content.return_value = [b"x" * 6, b"x" * 6]
+    response.__enter__.return_value = response
+    with patch.object(nipyapi.config, "asset_download_max_bytes", 10), patch(
+        "nipyapi.ci.upload_asset.requests.get", return_value=response
+    ) as get:
+        with pytest.raises(ValueError, match="exceeds the 10-byte limit"):
+            ci.upload_asset(context_id=ctx.id, url="https://example.invalid/big.jar")
+    assert get.call_args.kwargs["timeout"] == nipyapi.config.long_max_wait
+    assert nipyapi.parameters.list_assets(ctx.id) == []
+
+
+def test_upload_asset_download_errors_hide_url(fix_context, caplog):
+    """Download logs and errors name the file, never the URL."""
+    import logging
+
+    import requests
+
+    ctx = fix_context.generate()
+    url = "https://user:secret@example.invalid/drv.jar?token=hidden"
+    failed = MagicMock(ok=False, status_code=403)
+    failed.__enter__.return_value = failed
+    caplog.set_level(logging.DEBUG)
+    with patch("nipyapi.ci.upload_asset.requests.get", return_value=failed):
+        with pytest.raises(ValueError, match="'drv.jar': HTTP 403") as denied:
+            ci.upload_asset(context_id=ctx.id, url=url)
+    with patch(
+        "nipyapi.ci.upload_asset.requests.get",
+        side_effect=requests.ConnectionError(f"cannot reach {url}"),
+    ):
+        with pytest.raises(ValueError, match="'drv.jar': ConnectionError") as unreachable:
+            ci.upload_asset(context_id=ctx.id, url=url)
+    for text in (str(denied.value), str(unreachable.value), caplog.text):
+        assert "secret" not in text and "token" not in text
+    assert unreachable.value.__cause__ is None
 
 
 def test_upload_asset_custom_filename(fix_context, tmp_path):
@@ -2432,7 +2579,9 @@ def test_export_import_roundtrip_simple(fix_pg, fix_context, tmp_path):
         parameters_file=str(export_file)
     )
 
-    assert result["parameters_updated"] == "2"
+    # Only the modified parameter differs from the export
+    assert result["parameters_updated"] == "1"
+    assert result["parameters_unchanged"] == "1"
 
     # Verify values were restored
     updated_ctx = nipyapi.parameters.get_parameter_context(ctx.id, "id")

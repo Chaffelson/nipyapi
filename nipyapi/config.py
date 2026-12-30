@@ -47,6 +47,10 @@ long_retry_delay = 5
 # and long max wait
 long_max_wait = 120
 
+# --- Asset downloads ------
+# Largest asset download accepted, in bytes
+asset_download_max_bytes = 256 * 1024 * 1024
+
 
 # --- Object Filters ------
 # This sets the mappings of where in the native datatype objects to find

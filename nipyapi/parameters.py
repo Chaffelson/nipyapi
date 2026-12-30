@@ -40,6 +40,7 @@ __all__ = [
     "list_all_parameter_contexts",
     "list_orphaned_contexts",
     "create_parameter_context",
+    "ensure_parameter_context",
     "delete_parameter_context",
     "get_parameter_context",
     "update_parameter_context",
@@ -52,6 +53,8 @@ __all__ = [
     # Hierarchy functions
     "get_parameter_context_hierarchy",
     "get_parameter_ownership_map",
+    "plan_parameter_changes",
+    "apply_parameter_changes",
     "update_parameter_in_context",
     # Asset functions
     "list_assets",
@@ -224,6 +227,9 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
             required property.
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name".
+        detach_inheritors (bool): With delete_contexts, first remove the provided
+            contexts from the inheritance of every other context. A provided
+            context bound to a process group is still refused (default: False).
         allow_dynamic (bool): Allow keys absent from static property descriptors.
         refresh (bool): Refresh the provider before updating. Defaults to True.
 
@@ -266,8 +272,9 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
     )
 
 
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def delete_parameter_provider(
-    provider, delete_contexts=False, greedy=False, identifier_type="auto"
+    provider, delete_contexts=False, greedy=False, identifier_type="auto", detach_inheritors=False
 ):
     """Delete a parameter provider, optionally with the contexts it provides.
 
@@ -310,6 +317,21 @@ def delete_parameter_provider(
     if delete_contexts:
         own_ids = {ref.id for ref in live.component.referencing_parameter_contexts or []}
         all_contexts = list_all_parameter_contexts()
+        if detach_inheritors:
+            for other in all_contexts:
+                inherited = [
+                    ref.id
+                    for ref in other.component.inherited_parameter_contexts or []
+                    if ref.id in own_ids
+                ]
+                if other.id not in own_ids and inherited:
+                    log.info(
+                        "Removing %s from the inheritance of %s", inherited, other.component.name
+                    )
+                    set_inherited_parameter_contexts(
+                        other, inherited, mode="remove", identifier_type="id"
+                    )
+            all_contexts = list_all_parameter_contexts()
         contexts = [ctx for ctx in all_contexts if ctx.id in own_ids]
         in_use = []
         for ctx in contexts:
@@ -759,6 +781,30 @@ def create_parameter_context(name, description=None, parameters=None, inherited_
     return out
 
 
+def ensure_parameter_context(name, description=None):
+    """Get or create a parameter context by exact name.
+
+    An existing context is returned unchanged, so description only applies when
+    the context is created.
+
+    Args:
+        name (str): Exact context name.
+        description (str): Optional description, used when creating.
+
+    Returns:
+        ParameterContextEntity: The existing or created context.
+
+    Raises:
+        ValueError: Several contexts have the name.
+    """
+    live = get_parameter_context(name, identifier_type="name", greedy=False)
+    if isinstance(live, list):
+        raise ValueError(
+            "Found {0} parameter contexts named {1}; expected one".format(len(live), name)
+        )
+    return live or create_parameter_context(name, description=description)
+
+
 def update_parameter_context(context):
     """
     Update an already existing Parameter Context.
@@ -860,8 +906,14 @@ def _inherited_context_references(context, inherited, mode, greedy, identifier_t
     return references
 
 
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def set_inherited_parameter_contexts(
-    context, inherited, mode="prepend", greedy=True, identifier_type="auto"
+    context,
+    inherited,
+    mode="prepend",
+    greedy=True,
+    identifier_type="auto",
+    skip_unchanged=False,
 ):
     """Prepend, replace, append or remove inherited contexts without changing local parameters.
 
@@ -882,9 +934,14 @@ def set_inherited_parameter_contexts(
             skips listed contexts that are not inherited.
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name" for string identifiers.
+        skip_unchanged (bool): If True, and the resulting inheritance is the
+            current one (same contexts, same order), return None without
+            submitting an update. An update request stops and restarts the
+            components that use the context (default: False, always submit).
 
     Returns:
-        ParameterContextUpdateRequestDTO: Completed update and affected components.
+        ParameterContextUpdateRequestDTO: Completed update and affected components,
+        or None when skip_unchanged and nothing would change.
 
     Raises:
         ValueError: Invalid mode, missing/ambiguous context, or failed update.
@@ -900,6 +957,10 @@ def set_inherited_parameter_contexts(
     )
     live = get_parameter_context(live.id, identifier_type="id")
     references = _inherited_context_references(live, inherited, mode, greedy, identifier_type)
+    current = [ref.id for ref in live.component.inherited_parameter_contexts or []]
+    if skip_unchanged and [ref.id for ref in references] == current:
+        log.debug("Inheritance of %s unchanged; not updating", live.component.name)
+        return None
     return _submit_parameter_context_update(
         live,
         ParameterContextDTO(
@@ -1385,7 +1446,7 @@ def get_parameter_context_hierarchy(context_id, include_bindings=False, include_
             - name: Context name
             - parameters: List of parameter info dicts (if include_parameters=True)
                 Each parameter dict contains: name, description, sensitive, value,
-                has_asset, asset_name
+                has_asset, asset_name, asset_id
             - inherited: List of child hierarchy dicts (recursive)
             - bound_process_groups: List of {id, name} dicts (if include_bindings=True)
 
@@ -1429,6 +1490,7 @@ def get_parameter_context_hierarchy(context_id, include_bindings=False, include_
                     "value": None if param.sensitive else param.value,
                     "has_asset": bool(assets),
                     "asset_name": assets[0].name if assets else None,
+                    "asset_id": assets[0].id if assets else None,
                 }
             )
 
@@ -1467,7 +1529,7 @@ def get_parameter_ownership_map(context_id):
     Returns:
         dict mapping parameter names to ownership info dicts. Each ownership
         dict has: context_id, context_name, description, sensitive, has_asset,
-        asset_name, and current_value (None if sensitive).
+        asset_name, asset_id, and current_value (None if sensitive).
 
     Example::
 
@@ -1477,6 +1539,10 @@ def get_parameter_ownership_map(context_id):
     """
 
     hierarchy = get_parameter_context_hierarchy(context_id)
+    return _ownership_from_hierarchy(hierarchy)
+
+
+def _ownership_from_hierarchy(hierarchy):
     ownership_map = {}
 
     def _traverse(h):
@@ -1490,6 +1556,7 @@ def get_parameter_ownership_map(context_id):
                 "sensitive": param["sensitive"],
                 "has_asset": param["has_asset"],
                 "asset_name": param["asset_name"],
+                "asset_id": param["asset_id"],
                 "current_value": param["value"],
             }
         for child in h["inherited"]:
@@ -1497,6 +1564,216 @@ def get_parameter_ownership_map(context_id):
 
     _traverse(hierarchy)
     return ownership_map
+
+
+def _asset_reference(name, entry):
+    """Return an asset dict for an asset reference entry, or None for a value."""
+    if isinstance(entry, nipyapi.nifi.AssetReferenceDTO):
+        entry = {"id": entry.id, "name": entry.name}
+    if isinstance(entry, (list, tuple)):
+        raise ValueError(f"Parameter '{name}': give one asset reference, not a list")
+    if not isinstance(entry, dict):
+        return None
+    if not entry.get("id") or not entry.get("name"):
+        raise ValueError(f"Parameter '{name}': an asset reference needs 'id' and 'name'")
+    return entry
+
+
+# pylint: disable-next=too-many-locals,too-many-statements
+def plan_parameter_changes(context_id, owner_values=None, target_values=None):
+    """
+    Plan the parameter writes needed to reach a desired state, without writing.
+
+    Reads the target context and its inherited contexts once, then works out
+    which parameters differ from the desired state and in which context each
+    must be written. Apply the result with :func:`apply_parameter_changes`,
+    which sends one update per context.
+
+    The target is the context given as ``context_id``. A parameter's owner is
+    the context NiFi resolves it from: the target if it defines the name,
+    otherwise the first inherited context that does (see
+    :func:`get_parameter_ownership_map`).
+
+    Args:
+        context_id (str): The target parameter context ID.
+        owner_values (dict): Parameter name to entry, written in the
+            parameter's owner. If the owner is an inherited context, every
+            context inheriting it sees the change. Unknown names are errors.
+        target_values (dict): Parameter name to entry, written in the target
+            whatever it inherits. A name the target does not define is
+            created there; if an inherited context defines it, the new
+            parameter overrides that definition for the target only.
+
+    Each entry is one of:
+        - a value (str), written as given
+        - None, which clears the value
+        - an asset reference, bound to the parameter: a dict with ``id`` and
+          ``name`` keys (as returned by :func:`upload_asset`) or an
+          ``AssetReferenceDTO``
+
+    Written parameters keep their owner's sensitivity and description; NiFi
+    requires an override to match the sensitivity of the parameter it
+    overrides. A value that is not sensitive is left alone when it already
+    matches; a sensitive value cannot be read back, so it is always written.
+    Sensitive parameters cannot reference assets, so an asset for one is an
+    error. Setting a value on a parameter that references an asset replaces
+    the reference and adds a warning. A name may be in both inputs when its
+    owner is an inherited context, setting the shared value and the target's
+    own; a name written twice to one context is an error.
+
+    Returns:
+        dict with keys:
+            - context_id, context_name: the target context
+            - changes: context ID to the list of ParameterEntity to submit
+            - entries: one dict per declared name with parameter, context,
+              context_id, sensitive, action, inherited (written in a context
+              other than the target), overrides (the overridden owner's name,
+              or None) and detail (a sentence describing the change); values
+              are never included
+            - warnings, errors: lists of messages
+
+    Actions:
+        - UNCHANGED: already in the desired state
+        - UPDATE: an existing value is written
+        - BIND: an existing parameter is bound to an asset
+        - CREATE: a new parameter is created in the target
+        - OVERRIDE: a new parameter is created in the target, overriding the
+          definition in an inherited context
+
+    Raises:
+        ValueError: If an entry is a malformed asset reference.
+
+    Example::
+
+        >>> plan = plan_parameter_changes(ctx_id, owner_values={"Batch Size": "500"})
+        >>> if not plan["errors"]:
+        ...     apply_parameter_changes(plan)
+    """
+    hierarchy = get_parameter_context_hierarchy(context_id)
+    ownership = _ownership_from_hierarchy(hierarchy)
+    plan = {
+        "context_id": hierarchy["id"],
+        "context_name": hierarchy["name"],
+        "changes": {},
+        "entries": [],
+        "warnings": [],
+        "errors": [],
+    }
+    written = set()
+
+    def _detail(name, action, where, owner):
+        if action == "UNCHANGED":
+            return f"'{name}' already set in '{where}'"
+        if action == "CREATE":
+            return f"'{name}' created in '{where}'"
+        if action == "OVERRIDE":
+            overridden = owner["context_name"]
+            return (
+                f"'{name}' created in '{where}', overriding '{overridden}'; "
+                f"later changes to '{name}' in '{overridden}' will not apply to '{where}'"
+            )
+        verb = "bound to an asset" if action == "BIND" else "updated"
+        if where != hierarchy["name"]:
+            return (
+                f"'{name}' {verb} in inherited context '{where}'; "
+                f"affects every context inheriting '{where}'"
+            )
+        return f"'{name}' {verb} in '{where}'"
+
+    def _add(name, target, owner, action, entity=None):
+        target_id, target_name = target
+        if (name, target_id) in written:
+            plan["errors"].append(
+                f"Parameter '{name}' is declared more than once for context '{target_name}'"
+            )
+        written.add((name, target_id))
+        plan["entries"].append(
+            {
+                "parameter": name,
+                "context": target_name,
+                "context_id": target_id,
+                "sensitive": bool(owner and owner["sensitive"]),
+                "action": action,
+                "inherited": target_id != hierarchy["id"],
+                "overrides": owner["context_name"] if action == "OVERRIDE" else None,
+                "detail": _detail(name, action, target_name, owner),
+            }
+        )
+        if entity is not None:
+            plan["changes"].setdefault(target_id, []).append(entity)
+
+    def _plan(name, entry, owner, target, new_action):
+        exists = owner is not None and owner["context_id"] == target[0]
+        description = owner["description"] if owner else None
+        asset = _asset_reference(name, entry)
+        if asset is not None:
+            if owner and owner["sensitive"]:
+                plan["errors"].append(
+                    f"Parameter '{name}' is sensitive; sensitive parameters cannot reference assets"
+                )
+                return
+            if exists and owner["asset_id"] == asset["id"]:
+                _add(name, target, owner, "UNCHANGED")
+                return
+            entity = prepare_parameter_with_asset(
+                name, asset_id=asset["id"], asset_name=asset["name"], description=description
+            )
+            _add(name, target, owner, "BIND" if exists else new_action, entity)
+            return
+        if exists and not owner["sensitive"] and not owner["has_asset"]:
+            if owner["current_value"] == entry:
+                _add(name, target, owner, "UNCHANGED")
+                return
+        if exists and owner["has_asset"]:
+            plan["warnings"].append(
+                f"Parameter '{name}' references asset '{owner['asset_name']}'; "
+                "setting a value replaces the reference"
+            )
+        entity = prepare_parameter(
+            name, entry, description=description, sensitive=bool(owner and owner["sensitive"])
+        )
+        _add(name, target, owner, "UPDATE" if exists else new_action, entity)
+
+    for name, entry in (owner_values or {}).items():
+        owner = ownership.get(name)
+        if owner is None:
+            plan["errors"].append(f"Parameter '{name}' not found in any context")
+            continue
+        _plan(name, entry, owner, (owner["context_id"], owner["context_name"]), "UPDATE")
+
+    for name, entry in (target_values or {}).items():
+        owner = ownership.get(name)
+        new_action = "OVERRIDE" if owner else "CREATE"
+        _plan(name, entry, owner, (hierarchy["id"], hierarchy["name"]), new_action)
+
+    return plan
+
+
+def apply_parameter_changes(plan):
+    """
+    Submit a plan from :func:`plan_parameter_changes`, one update per context.
+
+    Each update is a single NiFi update request, so components referencing a
+    context are stopped and restarted once however many of its parameters
+    change. Contexts with no changes are not touched.
+
+    Args:
+        plan (dict): The plan to submit.
+
+    Returns:
+        list[str]: IDs of the contexts updated, in submission order.
+
+    Raises:
+        ValueError: If the plan has errors; nothing is written.
+    """
+    if plan["errors"]:
+        raise ValueError("Parameter plan has errors: " + "; ".join(plan["errors"]))
+    for target_id, parameters in plan["changes"].items():
+        ctx = get_parameter_context(target_id, identifier_type="id")
+        ctx.component.parameters = parameters
+        update_parameter_context(ctx)
+        log.info("Updated %d parameter(s) in context %s", len(parameters), target_id)
+    return list(plan["changes"])
 
 
 def update_parameter_in_context(context_id, param_name, value, create_if_missing=False):
