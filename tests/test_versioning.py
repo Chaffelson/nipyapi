@@ -250,6 +250,14 @@ def test_ensure_registry_client_updates_existing():
     # Client ID should be the same (updated, not recreated)
     assert updated.id == initial.id
 
+    # The same properties again write nothing
+    again = versioning.ensure_registry_client(
+        name=client_name,
+        reg_type='org.apache.nifi.github.GitHubFlowRegistryClient',
+        properties={'Default Branch': 'develop'}
+    )
+    assert again.revision.version == updated.revision.version
+
     # Clean up
     versioning.delete_registry_client(updated)
 

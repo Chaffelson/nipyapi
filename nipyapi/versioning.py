@@ -382,7 +382,9 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
     Note:
         Names are matched exactly.
         For NiFi Registry clients, URI mismatch triggers recreation.
-        For Git-based clients, properties trigger an update (not recreation).
+        For Git-based clients, properties trigger an update (not recreation),
+        only when a requested property or the description would change; a
+        requested sensitive property always does, as NiFi reads it back masked.
     """
     # Determine if this is a NiFi Registry or Git-based registry
     client_type = reg_type or "org.apache.nifi.registry.flow.NifiRegistryFlowRegistryClient"
@@ -424,8 +426,11 @@ def ensure_registry_client(  # pylint: disable=too-many-arguments,too-many-posit
             )
             delete_registry_client(existing)
         else:
-            # For Git-based registries: update if properties provided, else return existing
-            if properties:
+            # For Git-based registries: update only when a requested property or
+            # the description would change
+            if nipyapi.utils.needs_property_write(existing.component, properties) or (
+                description and description != existing.component.description
+            ):
                 log.debug("Updating existing registry client with new properties: %s", name)
                 return update_registry_client(
                     existing, properties=properties, description=description
