@@ -105,9 +105,12 @@ def resolve_entity(  # pylint: disable=too-many-arguments,too-many-positional-ar
             e.g., nipyapi.canvas.get_processor, nipyapi.versioning.get_registry_client
         expected_type: The class the result should be (e.g., nipyapi.nifi.ProcessorEntity).
             Used to validate object inputs and for error messages.
-        strict (bool): Error handling mode:
+        strict (bool or str): Error handling mode:
             - True (default): 0 matches -> ValueError, multiple -> ValueError
             - False: 0 matches -> None, multiple -> list
+            - "missing": 0 matches -> ValueError, multiple -> list
+            - "ambiguous": 0 matches -> None, multiple -> ValueError; for
+              lookups where the entity may be absent but must be unique
         greedy (bool): For name matching, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifiers:
             - "auto" (default): UUID format -> ID lookup, else -> name lookup
@@ -115,11 +118,12 @@ def resolve_entity(  # pylint: disable=too-many-arguments,too-many-positional-ar
             - "name": Force name lookup
 
     Returns:
-        Entity object of expected_type (or None/list if strict=False).
+        Entity object of expected_type, or None / list where strict allows.
 
     Raises:
         TypeError: If identifier is not a string or instance of expected_type.
-        ValueError: If strict=True and 0 or multiple matches are found.
+        ValueError: If strict is not a bool, "missing" or "ambiguous", or if
+            0 or multiple matches are found where strict forbids them.
 
     Examples:
         # In canvas.py action functions
@@ -219,18 +223,24 @@ def _call_getter(getter_func, identifier, identifier_type, greedy):
 
 
 def _apply_strict_mode(result, identifier, strict):
-    """Apply strict mode handling: raise on 0 or multiple matches."""
-    if not strict:
+    """Apply strict mode handling: raise on 0 and/or multiple matches."""
+    if strict not in (True, False, "missing", "ambiguous"):
+        raise ValueError("strict must be True, False, 'missing' or 'ambiguous'")
+    if strict is False:
         return result
 
     if result is None or (isinstance(result, list) and len(result) == 0):
-        raise ValueError(f"Not found: {identifier!r}")
+        if strict in (True, "missing"):
+            raise ValueError(f"Not found: {identifier!r}")
+        return None
 
     if isinstance(result, list) and len(result) > 1:
-        raise ValueError(
-            f"Ambiguous: {identifier!r} matched {len(result)} entities. "
-            f"Use a more specific identifier or identifier_type='id'."
-        )
+        if strict in (True, "ambiguous"):
+            raise ValueError(
+                f"Ambiguous: {identifier!r} matched {len(result)} entities. "
+                f"Use a more specific identifier or identifier_type='id'."
+            )
+        return result
 
     return result[0] if isinstance(result, list) else result
 

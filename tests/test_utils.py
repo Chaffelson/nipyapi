@@ -144,6 +144,16 @@ def test_filter_obj(fix_pg):
     assert r5 is None
 
 
+def test_filter_obj_exact_name_is_case_sensitive():
+    """An exact (non-greedy) name lookup matches only the same case; callers rely on this."""
+    services = [
+        nifi.ControllerServiceEntity(id=f"id-{n}", component=nifi.ControllerServiceDTO(name=n))
+        for n in ("CSV Reader", "csv reader", "CSV Reader Extra")
+    ]
+    assert utils.filter_obj(services, "CSV Reader", "name", greedy=False) is services[0]
+    assert utils.filter_obj(services, "CSV READER", "name", greedy=False) is None
+
+
 def test_wait_to_complete(monkeypatch):
     """Polling returns the truthy result, forwards arguments, and honors timing."""
     from types import SimpleNamespace
@@ -1215,6 +1225,44 @@ class TestResolveEntity:
 
         result = utils.resolve_entity("multiple", mock_getter, MockEntity, strict=False)
         assert result == entities
+
+    @pytest.mark.parametrize(
+        "strict, found, expected",
+        [
+            ("ambiguous", None, None),
+            ("ambiguous", "one", "one"),
+            ("ambiguous", "many", ValueError("Ambiguous")),
+            ("missing", None, ValueError("Not found")),
+            ("missing", "one", "one"),
+            ("missing", "many", "many"),
+        ],
+    )
+    def test_strict_names_one_check(self, strict, found, expected):
+        """strict='ambiguous' or 'missing' raises only for that case."""
+        class MockEntity:
+            pass
+
+        one, many = MockEntity(), [MockEntity(), MockEntity()]
+        results = {None: None, "one": one, "many": many}
+
+        def mock_getter(identifier, identifier_type="name", greedy=True):
+            return results[found]
+
+        if isinstance(expected, ValueError):
+            with pytest.raises(ValueError, match=str(expected)):
+                utils.resolve_entity("x", mock_getter, MockEntity, strict=strict)
+        else:
+            assert utils.resolve_entity("x", mock_getter, MockEntity, strict=strict) is results[expected]
+
+    def test_strict_rejects_unknown_mode(self):
+        """An unrecognised strict value is an error, not silently truthy."""
+        class MockEntity:
+            pass
+
+        with pytest.raises(ValueError, match="strict must be"):
+            utils.resolve_entity(
+                "x", lambda i, identifier_type="name", greedy=True: None, MockEntity, strict="yes"
+            )
 
 
 class TestResolveEntityIntegration:

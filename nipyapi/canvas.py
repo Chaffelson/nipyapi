@@ -183,7 +183,15 @@ def get_process_group_status(pg_id="root", detail="names"):
 
 
 @exception_handler(404, None)
-def get_process_group(identifier, identifier_type="name", greedy=True):
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def get_process_group(
+    identifier,
+    identifier_type="name",
+    greedy=True,
+    parent_pg="root",
+    descendants=True,
+    strict=False,
+):
     """
     Filters the list of all process groups against a given identifier string
     occurring in a given identifier_type field.
@@ -192,6 +200,15 @@ def get_process_group(identifier, identifier_type="name", greedy=True):
         identifier (str): the string to filter the list for
         identifier_type (str): the field to filter on, set in config.py
         greedy (bool): True for partial match, False for exact match
+        parent_pg (str or ProcessGroupEntity): For a name, the process group to
+            search below: an entity, a UUID, an exact name that matches one
+            group, or "root" (default)
+        descendants (bool): For a name, True (default) searches every group below
+            parent_pg and parent_pg itself; False only the groups directly
+            inside parent_pg
+        strict (bool or str): As utils.resolve_entity: True raises on no match or
+            several, "missing" only on no match, "ambiguous" only on several;
+            False (default) returns None or a list
 
     Returns:
         None for no matches, Single Object for unique match,
@@ -206,13 +223,22 @@ def get_process_group(identifier, identifier_type="name", greedy=True):
         # implementing separately to avoid recursing entire canvas
         out = nipyapi.nifi.ProcessGroupsApi().get_process_group(identifier)
     else:
-        obj = list_all_process_groups()
+        if parent_pg != "root":
+            parent_pg = nipyapi.utils.resolve_entity(
+                parent_pg,
+                get_process_group,
+                nipyapi.nifi.ProcessGroupEntity,
+                strict=True,
+                greedy=False,
+            ).id
+        obj = list_all_process_groups(parent_pg, descendants=descendants)
         out = nipyapi.utils.filter_obj(obj, identifier, identifier_type, greedy=greedy)
-    return out
+    # pylint: disable-next=protected-access
+    return nipyapi.utils._apply_strict_mode(out, identifier, strict)
 
 
 # pylint: disable=R1737
-def list_all_process_groups(pg_id="root"):
+def list_all_process_groups(pg_id="root", descendants=True):
     """
     Returns a flattened list of all Process Groups on the canvas.
     Potentially slow if you have a large canvas.
@@ -223,12 +249,18 @@ def list_all_process_groups(pg_id="root"):
     Args:
         pg_id (str): The UUID of the Process Group to start from, defaults to
             the Canvas root
+        descendants (bool): True (default) for every group below pg_id plus
+            pg_id itself; False for only the groups directly inside pg_id,
+            read in one call
 
     Returns:
          list[ProcessGroupEntity]
 
     """
     assert isinstance(pg_id, str), "pg_id should be a string"
+
+    if not descendants:
+        return list(get_flow(pg_id).process_group_flow.flow.process_groups or [])
 
     def flatten(parent_pg):
         """
@@ -933,10 +965,12 @@ def schedule_processor(processor, scheduled, refresh=True, greedy=True, identifi
         target = processor
 
     # Use direct processor API for all state changes (handles all transitions
-    # including from DISABLED state, which schedule_components cannot handle)
-    body = nipyapi.nifi.ProcessorRunStatusEntity(revision=target.revision, state=target_state)
-    with nipyapi.utils.rest_exceptions():
-        nipyapi.nifi.ProcessorsApi().update_run_status5(body=body, id=target.id)
+    # including from DISABLED state, which schedule_components cannot handle).
+    # Already in the target state (as just re-read): no request, only the wait for its threads.
+    if not refresh or target.component.state != target_state or target_state == "RUN_ONCE":
+        body = nipyapi.nifi.ProcessorRunStatusEntity(revision=target.revision, state=target_state)
+        with nipyapi.utils.rest_exceptions():
+            nipyapi.nifi.ProcessorsApi().update_run_status5(body=body, id=target.id)
 
     # Wait for target state
     return nipyapi.utils.wait_to_complete(_check_processor_state, target.id, target_state)
@@ -2265,14 +2299,15 @@ def ensure_controller(  # pylint: disable=too-many-arguments,too-many-positional
     assert isinstance(name, str)
     assert isinstance(controller_type, str)
     assert properties is None or isinstance(properties, dict)
-    controller = nipyapi.utils.filter_obj(
-        list_all_controllers(parent_pg.id, descendants=False, include_ancestors=False),
+    controller = get_controller(
         name,
-        "name",
+        parent_pg=parent_pg,
+        descendants=False,
+        include_ancestors=False,
+        include_reporting_tasks=False,
         greedy=False,
+        strict="ambiguous",
     )
-    if isinstance(controller, list):
-        raise ValueError(f"Several controller services in this group are named '{name}'")
     if not controller:
         controller = create_controller(
             parent_pg, _controller_type_for_create(controller_type, bundle), name=name
@@ -2289,7 +2324,9 @@ def list_all_management_controllers():
     return nipyapi.nifi.FlowApi().get_controller_services_from_controller().controller_services
 
 
-def get_management_controller(identifier, identifier_type="name", bool_response=False, greedy=True):
+def get_management_controller(
+    identifier, identifier_type="name", bool_response=False, greedy=True, strict=False
+):
     """Find controller-level services by name or ID.
 
     Args:
@@ -2298,13 +2335,17 @@ def get_management_controller(identifier, identifier_type="name", bool_response=
         bool_response (bool): Return False instead of raising when the API call fails,
             matching get_controller. A name with no match returns None.
         greedy (bool): Use substring matching instead of exact matching.
+        strict (bool or str): As utils.resolve_entity: True raises on no match or
+            several, "missing" only on no match, "ambiguous" only on several;
+            False (default) returns None or a list.
 
     Returns:
         ControllerServiceEntity or list or None or False: Matching management
             services. Process-group-scoped services are not returned.
 
     Raises:
-        ValueError: If the API request fails and bool_response is False.
+        ValueError: If the API request fails and bool_response is False, or the
+            matches are not allowed by strict.
     """
     assert isinstance(identifier, str)
     assert identifier_type in ["name", "id"]
@@ -2321,7 +2362,8 @@ def get_management_controller(identifier, identifier_type="name", bool_response=
         if bool_response:
             return False
         raise ValueError(exc.body) from exc
-    return result
+    # pylint: disable-next=protected-access
+    return nipyapi.utils._apply_strict_mode(result, identifier, strict)
 
 
 def create_management_controller(controller, name=None):
@@ -2411,9 +2453,9 @@ def ensure_management_controller(  # pylint: disable=too-many-arguments
     assert isinstance(name, str)
     assert isinstance(controller_type, str)
     assert properties is None or isinstance(properties, dict)
-    controller = get_management_controller(name, bool_response=True, greedy=False)
-    if isinstance(controller, list):
-        raise ValueError(f"Several controller-level services are named '{name}'")
+    controller = get_management_controller(
+        name, bool_response=True, greedy=False, strict="ambiguous"
+    )
     if not controller:
         controller = create_management_controller(
             _controller_type_for_create(controller_type, bundle), name=name
@@ -2671,15 +2713,20 @@ def schedule_controller(controller, scheduled, refresh=False, greedy=True, ident
     handle = nipyapi.nifi.ControllerServicesApi()
     if refresh:
         controller = nipyapi.canvas.get_controller(controller.id, "id")
-    # NiFi 2.x: update run status via ControllerServicesApi.update_run_status2
-    result = handle.update_run_status2(
-        id=controller.id,
-        body=nipyapi.nifi.ControllerServiceRunStatusEntity(
-            revision=controller.revision, state=target_state
-        ),
+    # NiFi 2.x: update run status via ControllerServicesApi.update_run_status2.
+    # Already in the target state (as just re-read): no request, only the wait.
+    heading = {"ENABLING": "ENABLED", "DISABLING": "DISABLED"}.get(
+        controller.component.state, controller.component.state
     )
-    if not result:
-        raise ValueError("Scheduling request failed")
+    if not refresh or heading != target_state:
+        result = handle.update_run_status2(
+            id=controller.id,
+            body=nipyapi.nifi.ControllerServiceRunStatusEntity(
+                revision=controller.revision, state=target_state
+            ),
+        )
+        if not result:
+            raise ValueError("Scheduling request failed")
     state_test = nipyapi.utils.wait_to_complete(
         _schedule_controller_state,
         controller.id,
@@ -2788,12 +2835,17 @@ def schedule_all_controllers(pg_id, scheduled, strict=False, include_ancestors=T
     return result
 
 
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def get_controller(
     identifier,
     identifier_type="name",
     bool_response=False,
     include_reporting_tasks=True,
     greedy=True,
+    parent_pg="root",
+    descendants=True,
+    include_ancestors=True,
+    strict=False,
 ):
     """
     Retrieve a given Controller Service
@@ -2806,6 +2858,16 @@ def get_controller(
             deletion completion. A name with no match still returns None.
         include_reporting_tasks (bool): If True, will include Reporting Tasks in the search
         greedy (bool): Whether to exact match (False) or partial match (True)
+        parent_pg (str or ProcessGroupEntity): For a name, the process group to
+            search from: an entity, a UUID, an exact name that matches one
+            group, or "root" (default)
+        descendants (bool): For a name, also search groups below parent_pg
+            (default: True)
+        include_ancestors (bool): For a name, also search services parent_pg inherits
+            from its parent groups (default: True)
+        strict (bool or str): As utils.resolve_entity: True raises on no match or
+            several, "missing" only on no match, "ambiguous" only on several;
+            False (default) returns None or a list
 
     Returns:
         ControllerServiceEntity or list or None or False: False only when
@@ -2820,13 +2882,20 @@ def get_controller(
         if identifier_type == "id":
             out = handle.get_controller_service(identifier)
         else:
-            obj = list_all_controllers(include_reporting_tasks=include_reporting_tasks)
+            obj = list_all_controllers(
+                parent_pg,
+                descendants=descendants,
+                include_reporting_tasks=include_reporting_tasks,
+                include_ancestors=include_ancestors,
+                greedy=False,
+            )
             out = nipyapi.utils.filter_obj(obj, identifier, identifier_type, greedy=greedy)
     except nipyapi.nifi.rest.ApiException as e:
         if bool_response:
             return False
         raise ValueError(e.body) from e
-    return out
+    # pylint: disable-next=protected-access
+    return nipyapi.utils._apply_strict_mode(out, identifier, strict)
 
 
 def list_all_controller_types():

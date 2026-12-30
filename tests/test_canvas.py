@@ -68,6 +68,16 @@ def test_list_all_process_groups(fix_pg):
     assert r2[0].id == pg_2.id
 
 
+def test_list_all_process_groups_direct_children_only(fix_pg):
+    """descendants=False lists only the groups directly inside pg_id."""
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent)
+    fix_pg.generate(parent_pg=child)
+    assert [pg.id for pg in canvas.list_all_process_groups(parent.id, descendants=False)] == [child.id]
+    root_children = {pg.id for pg in canvas.list_all_process_groups("root", descendants=False)}
+    assert parent.id in root_children and child.id not in root_children
+
+
 def test_create_process_group():
     r = canvas.create_process_group(
         parent_pg=canvas.get_process_group(canvas.get_root_pg_id(), 'id'),
@@ -161,6 +171,32 @@ def test_get_process_group(fix_pg):
     assert isinstance(pg_list, list)
     # the two duplicates, and root = 3
     assert len(pg_list) == 3
+
+
+def test_get_process_group_scope_and_strict(fix_pg):
+    """A name can be looked up among one group's direct children; strict requires the match count."""
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent)
+    grandchild = fix_pg.generate(parent_pg=child)
+    name = child.status.name
+    assert grandchild.status.name == name
+    # Direct children only: the grandchild of the same name is not seen
+    found = canvas.get_process_group(name, greedy=False, parent_pg=parent.id, descendants=False, strict=True)
+    assert found.id == child.id
+    # The parent may also be given as an entity
+    found = canvas.get_process_group(name, greedy=False, parent_pg=parent, descendants=False)
+    assert found.id == child.id
+    assert canvas.get_process_group(
+        'nipyapi_test_missing_pg', parent_pg=parent.id, descendants=False, strict='ambiguous') is None
+    with pytest.raises(ValueError, match='Not found'):
+        canvas.get_process_group('nipyapi_test_missing_pg', strict=True)
+    with pytest.raises(ValueError, match='Ambiguous'):
+        canvas.get_process_group(name, greedy=False, parent_pg=parent.id, strict='ambiguous')
+    # A parent given by name must match exactly one group
+    with pytest.raises(ValueError, match='Not found'):
+        canvas.get_process_group(name, parent_pg='nipyapi_test_missing_pg')
+    with pytest.raises(ValueError, match='Ambiguous'):
+        canvas.get_process_group(name, parent_pg=name)
 
 
 def test_delete_process_group(fix_pg, fix_proc):
@@ -410,6 +446,23 @@ def test_schedule_processor(fix_proc):
     # Test invalid value raises ValueError
     with pytest.raises(ValueError, match="scheduled must be bool or one of"):
         _ = canvas.schedule_processor(f_p1, 'BANANA')
+
+
+def test_schedule_processor_already_in_state_sends_nothing(fix_proc, monkeypatch):
+    """A processor already in the target state is not sent a run-status request."""
+    f_p1 = fix_proc.generate()
+    sent = []
+    real = nifi.ProcessorsApi.update_run_status5
+    monkeypatch.setattr(nifi.ProcessorsApi, 'update_run_status5',
+                        lambda self, **kw: sent.append(kw['body'].state) or real(self, **kw))
+    assert canvas.schedule_processor(f_p1, False) is True
+    assert sent == []
+    # refresh=False trusts nothing it was given, so the request is still sent
+    assert canvas.schedule_processor(f_p1, False, refresh=False) is True
+    assert sent == ['STOPPED']
+    assert canvas.schedule_processor(f_p1, True) is True
+    assert sent == ['STOPPED', 'RUNNING']
+    assert canvas.schedule_processor(f_p1, False) is True
 
 
 def test_schedule_port(fix_proc):
@@ -1008,7 +1061,7 @@ def test_ensure_controller_duplicate_name(fix_pg, fix_multi_version_service):
     name = conftest.test_controller_name
     canvas.create_controller(parent, mv.v1_type, name=name)
     canvas.create_controller(parent, mv.v1_type, name=name)
-    with pytest.raises(ValueError, match="Several controller services"):
+    with pytest.raises(ValueError, match="Ambiguous: .* matched 2"):
         canvas.ensure_controller(parent, name, mv.type_name)
 
 
@@ -1097,8 +1150,16 @@ def test_get_management_controller(fix_mgmt_cont, fix_cont):
         canvas.get_management_controller(str(uuid.uuid4()), 'id')
     duplicate = fix_mgmt_cont.generate('_dup')
     fix_mgmt_cont.generate('_dup')
-    with pytest.raises(ValueError, match='Several controller-level services'):
+    with pytest.raises(ValueError, match='Ambiguous: .* matched 2'):
         canvas.ensure_management_controller(duplicate.component.name, _MGMT_CS_TYPE)
+    # strict: True needs exactly one, "ambiguous" allows none, "missing" allows several
+    with pytest.raises(ValueError, match='Ambiguous'):
+        canvas.get_management_controller(duplicate.component.name, greedy=False, strict='ambiguous')
+    assert canvas.get_management_controller('nipyapi_test_missing_mgmt', strict='ambiguous') is None
+    with pytest.raises(ValueError, match='Not found'):
+        canvas.get_management_controller('nipyapi_test_missing_mgmt', strict=True)
+    assert len(canvas.get_management_controller(duplicate.component.name, greedy=False, strict='missing')) == 2
+    assert canvas.get_management_controller(first.component.name, greedy=False, strict=True).id == first.id
 
 
 def test_create_management_controller():
@@ -1245,6 +1306,29 @@ def test_get_controller(fix_pg, fix_cont):
     assert canvas.get_controller('nipyapi_test_missing_controller', bool_response=True) is None
 
 
+def test_get_controller_scope_and_strict(fix_pg, fix_cont):
+    """A name can be looked up in one group only; strict requires the match count."""
+    parent = fix_pg.generate()
+    child = fix_pg.generate(parent_pg=parent)
+    in_parent = fix_cont(parent_pg=parent)
+    in_child = fix_cont(parent_pg=child)
+    name = in_parent.component.name
+    assert in_child.component.name == name
+    # Default: the whole canvas, both match
+    assert len(canvas.get_controller(name, greedy=False)) == 2
+    # Scoped to one group's own services
+    own = dict(descendants=False, include_ancestors=False, greedy=False)
+    assert canvas.get_controller(name, parent_pg=parent.id, **own).id == in_parent.id
+    assert canvas.get_controller(name, parent_pg=child, strict=True, **own).id == in_child.id
+    # The child inherits the parent's service unless ancestors are excluded
+    assert len(canvas.get_controller(name, parent_pg=child.id, descendants=False, greedy=False)) == 2
+    with pytest.raises(ValueError, match='Ambiguous'):
+        canvas.get_controller(name, greedy=False, strict='ambiguous')
+    assert canvas.get_controller('nipyapi_test_missing_controller', strict='ambiguous') is None
+    with pytest.raises(ValueError, match='Not found'):
+        canvas.get_controller('nipyapi_test_missing_controller', strict=True)
+
+
 def test_schedule_controller(fix_pg, fix_cont):
     f_pg = fix_pg.generate()
     f_c1 = fix_cont(parent_pg=f_pg)
@@ -1281,6 +1365,19 @@ def test_schedule_controller(fix_pg, fix_cont):
     )
     assert r6.component.state == 'DISABLED'
 
+
+def test_schedule_controller_already_in_state_sends_nothing(fix_pg, fix_cont, monkeypatch):
+    """A refreshed service already in the target state is not sent a run-status request."""
+    f_c1 = fix_cont(parent_pg=fix_pg.generate())
+    sent = []
+    real = nifi.ControllerServicesApi.update_run_status2
+    monkeypatch.setattr(nifi.ControllerServicesApi, 'update_run_status2',
+                        lambda self, **kw: sent.append(kw['body'].state) or real(self, **kw))
+    assert canvas.schedule_controller(f_c1, False, refresh=True).component.state == 'DISABLED'
+    assert sent == []
+    # Default refresh=False sends, as the given entity's state may be stale
+    assert canvas.schedule_controller(f_c1, False).component.state == 'DISABLED'
+    assert sent == ['DISABLED']
 
 def test_schedule_all_controllers_timeout_names_pending(fix_pg, monkeypatch):
     """A state wait that times out names the services not yet in the state."""
