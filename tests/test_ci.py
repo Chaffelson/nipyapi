@@ -9,6 +9,7 @@ from unittest.mock import patch, MagicMock
 
 import nipyapi
 from nipyapi import ci
+from tests import conftest
 
 
 # =============================================================================
@@ -105,67 +106,38 @@ class TestEnsureRegistryValidation:
                 os.environ.pop("GL_REGISTRY_TOKEN", None)
 
 
-ADO_ENV_VARS = (
-    "NIFI_ADO_TENANT_ID",
-    "NIFI_ADO_CLIENT_ID",
-    "NIFI_ADO_CLIENT_SECRET",
-    "NIFI_ADO_ORG",
-    "NIFI_ADO_PROJECT",
-    "NIFI_ADO_REPO",
-)
-
-
 class TestEnsureRegistryAzureDevOps:
     """Test the Azure DevOps provider branch of ensure_registry (no NiFi)."""
 
-    def _clear_ado_env(self):
-        return {k: os.environ.pop(k, None) for k in ADO_ENV_VARS}
-
-    def _restore_ado_env(self, saved):
-        for key, value in saved.items():
-            if value is not None:
-                os.environ[key] = value
-            else:
-                os.environ.pop(key, None)
-
-    def test_azuredevops_missing_creds_raises(self):
+    def test_azuredevops_missing_creds_raises(self, fix_cleared_ado_env):
         """ADO provider without any creds raises ValueError listing all missing."""
-        saved = self._clear_ado_env()
-        try:
-            with pytest.raises(ValueError, match="Azure DevOps provider requires"):
-                ci.ensure_registry(provider="azuredevops")
-        finally:
-            self._restore_ado_env(saved)
+        with pytest.raises(ValueError, match="Azure DevOps provider requires"):
+            ci.ensure_registry(provider="azuredevops")
 
-    def test_azuredevops_partial_creds_lists_missing(self):
+    def test_azuredevops_partial_creds_lists_missing(self, fix_cleared_ado_env):
         """Only the missing ADO args are reported, not the supplied ones."""
-        saved = self._clear_ado_env()
-        try:
-            with pytest.raises(ValueError) as excinfo:
-                ci.ensure_registry(
-                    provider="azuredevops",
-                    tenant_id="t",
-                    client_id="c",
-                    client_secret="s",
-                    organization="org",
-                    # project + repository intentionally omitted
-                )
-            message = str(excinfo.value)
-            assert "project" in message
-            assert "repository" in message
-            assert "tenant_id" not in message
-        finally:
-            self._restore_ado_env(saved)
+        with pytest.raises(ValueError) as excinfo:
+            ci.ensure_registry(
+                provider="azuredevops",
+                tenant_id="t",
+                client_id="c",
+                client_secret="s",
+                organization="org",
+                # project + repository intentionally omitted
+            )
+        message = str(excinfo.value)
+        assert "project" in message
+        assert "repository" in message
+        assert "tenant_id" not in message
 
     @patch("nipyapi.versioning.ensure_azuredevops_registry")
-    def test_azuredevops_reads_env_and_delegates(self, mock_ensure):
+    def test_azuredevops_reads_env_and_delegates(self, mock_ensure, fix_cleared_ado_env):
         """ADO provider resolves NIFI_ADO_* env vars and delegates to versioning."""
         mock_client = MagicMock()
         mock_client.id = "ado-client-id"
         mock_client.component.name = "AzureDevOps-FlowRegistry"
         mock_ensure.return_value = mock_client
 
-        saved = self._clear_ado_env()
         old_branch = os.environ.pop("NIFI_REGISTRY_BRANCH", None)
         try:
             os.environ["NIFI_ADO_TENANT_ID"] = "tenant-123"
@@ -190,19 +162,17 @@ class TestEnsureRegistryAzureDevOps:
             # Default branch applied when neither arg nor env override present
             assert call_kwargs["default_branch"] == "main"
         finally:
-            self._restore_ado_env(saved)
             if old_branch:
                 os.environ["NIFI_REGISTRY_BRANCH"] = old_branch
 
     @patch("nipyapi.versioning.ensure_azuredevops_registry")
-    def test_azuredevops_args_override_env(self, mock_ensure):
+    def test_azuredevops_args_override_env(self, mock_ensure, fix_cleared_ado_env):
         """Explicit args take precedence over NIFI_ADO_* env vars."""
         mock_client = MagicMock()
         mock_client.id = "id"
         mock_client.component.name = "custom-name"
         mock_ensure.return_value = mock_client
 
-        saved = self._clear_ado_env()
         old_branch = os.environ.pop("NIFI_REGISTRY_BRANCH", None)
         try:
             os.environ["NIFI_ADO_ORG"] = "env-org"
@@ -222,34 +192,29 @@ class TestEnsureRegistryAzureDevOps:
             assert call_kwargs["name"] == "custom-name"
             assert call_kwargs["default_branch"] == "develop"
         finally:
-            self._restore_ado_env(saved)
             if old_branch:
                 os.environ["NIFI_REGISTRY_BRANCH"] = old_branch
 
     @patch("nipyapi.versioning.ensure_azuredevops_registry")
-    def test_azuredevops_provider_aliases(self, mock_ensure):
+    def test_azuredevops_provider_aliases(self, mock_ensure, fix_cleared_ado_env):
         """'azure-devops' and 'ado' aliases route to the ADO branch."""
         mock_client = MagicMock()
         mock_client.id = "id"
         mock_client.component.name = "n"
         mock_ensure.return_value = mock_client
 
-        saved = self._clear_ado_env()
-        try:
-            for alias in ("azure-devops", "ado"):
-                mock_ensure.reset_mock()
-                ci.ensure_registry(
-                    provider=alias,
-                    tenant_id="t",
-                    client_id="c",
-                    client_secret="s",
-                    organization="o",
-                    project="p",
-                    repository="r",
-                )
-                assert mock_ensure.called
-        finally:
-            self._restore_ado_env(saved)
+        for alias in ("azure-devops", "ado"):
+            mock_ensure.reset_mock()
+            ci.ensure_registry(
+                provider=alias,
+                tenant_id="t",
+                client_id="c",
+                client_secret="s",
+                organization="o",
+                project="p",
+                repository="r",
+            )
+            assert mock_ensure.called
 
 
 class TestEnsureAzureDevOpsRegistryValidation:
@@ -628,7 +593,6 @@ def test_cleanup_with_orphaned_contexts():
 def test_cleanup_orphaned_contexts_scoped(fix_pg, fix_context, fix_param_provider):
     """Orphan cleanup removes the deleted group's unused contexts and nothing else."""
     import nipyapi
-    from tests import conftest
 
     params = nipyapi.parameters
     name = conftest.test_basename + '_scoped_'
@@ -668,7 +632,6 @@ def test_cleanup_orphaned_contexts_scoped(fix_pg, fix_context, fix_param_provide
 def test_cleanup_orphaned_contexts_edge_cases(fix_pg, fix_context):
     """A group without a context deletes no contexts; with delete_parameter_context both flags combine."""
     import nipyapi
-    from tests import conftest
 
     params = nipyapi.parameters
     name = conftest.test_basename + '_edge_'
@@ -1342,53 +1305,28 @@ def test_upload_asset_with_param_link(fix_context, tmp_path):
     nipyapi.parameters.delete_asset(ctx.id, result["asset_id"])
 
 
-def _inherited_pg(fix_pg, fix_context, suffix):
-    """A PG whose own context inherits one holding Owned='a' and a sensitive Secret."""
-    import nipyapi
-    from tests import conftest
-
-    child = fix_context.generate(name=conftest.test_parameter_context_name + "_ci_child" + suffix)
-    child.component.parameters = [
-        nipyapi.parameters.prepare_parameter("Owned", "a", description="kept"),
-        nipyapi.parameters.prepare_parameter("Secret", "s", sensitive=True),
-    ]
-    nipyapi.parameters.update_parameter_context(child)
-    own = nipyapi.parameters.create_parameter_context(
-        name=conftest.test_parameter_context_name + "_ci_own" + suffix,
-        inherited_contexts=[child],
-    )
+def test_configure_params_overrides_with_inherited_sensitivity(fix_pg, fix_inherited_chain):
+    """configure_params writes the PG's own context and keeps sensitivity."""
+    own, child = fix_inherited_chain
     pg = fix_pg.generate()
     nipyapi.parameters.assign_context_to_process_group(pg, own.id)
-    return pg, own, child
-
-
-def _live_param(ctx_id, name):
-    import nipyapi
-
-    ctx = nipyapi.parameters.get_parameter_context(ctx_id, identifier_type="id")
-    return next(
-        (p.parameter for p in ctx.component.parameters or [] if p.parameter.name == name), None
-    )
-
-
-def test_configure_params_overrides_with_inherited_sensitivity(fix_pg, fix_context):
-    """configure_params writes the PG's own context and keeps sensitivity."""
-    pg, own, child = _inherited_pg(fix_pg, fix_context, "_cp")
 
     result = ci.configure_params(
         process_group_id=pg.id, parameters={"Owned": "b", "Secret": "t", "Count": 3}
     )
 
     assert result["parameters_count"] == "3"
-    assert _live_param(own.id, "Owned").value == "b"
-    assert _live_param(own.id, "Secret").sensitive
-    assert _live_param(own.id, "Count").value == "3"
-    assert _live_param(child.id, "Owned").value == "a"
+    assert conftest.live_parameter(own.id, "Owned").value == "b"
+    assert conftest.live_parameter(own.id, "Secret").sensitive
+    assert conftest.live_parameter(own.id, "Count").value == "3"
+    assert conftest.live_parameter(child.id, "Owned").value == "a"
 
 
-def test_configure_params_skips_unchanged_and_clears(fix_pg, fix_context):
+def test_configure_params_skips_unchanged_and_clears(fix_pg, fix_inherited_chain):
     """A repeat run writes only sensitive values; None clears a value."""
-    pg, own, _child = _inherited_pg(fix_pg, fix_context, "_cp2")
+    own = fix_inherited_chain.parent
+    pg = fix_pg.generate()
+    nipyapi.parameters.assign_context_to_process_group(pg, own.id)
     ci.configure_params(process_group_id=pg.id, parameters={"Owned": "b", "Secret": "t"})
 
     again = ci.configure_params(process_group_id=pg.id, parameters={"Owned": "b", "Secret": "t"})
@@ -1396,12 +1334,14 @@ def test_configure_params_skips_unchanged_and_clears(fix_pg, fix_context):
     assert again["parameters_unchanged"] == "1"
 
     ci.configure_params(process_group_id=pg.id, parameters={"Owned": None})
-    assert _live_param(own.id, "Owned").value is None
+    assert conftest.live_parameter(own.id, "Owned").value is None
 
 
-def test_configure_inherited_params_skips_unchanged(fix_pg, fix_context):
+def test_configure_inherited_params_skips_unchanged(fix_pg, fix_inherited_chain):
     """Values already at the desired value are not written."""
-    pg, _own, child = _inherited_pg(fix_pg, fix_context, "_cip")
+    child = fix_inherited_chain.child
+    pg = fix_pg.generate()
+    nipyapi.parameters.assign_context_to_process_group(pg, fix_inherited_chain.parent.id)
 
     result = ci.configure_inherited_params(
         process_group_id=pg.id, parameters={"Owned": "a", "Secret": "s"}
@@ -1410,12 +1350,14 @@ def test_configure_inherited_params_skips_unchanged(fix_pg, fix_context):
     assert result["parameters_updated"] == "1"
     assert result["parameters_unchanged"] == "1"
     assert result["plan"] == f"Secret→{child.component.name}"
-    assert _live_param(child.id, "Owned").description == "kept"
+    assert conftest.live_parameter(child.id, "Owned").description == conftest.test_owned_param_description
 
 
-def test_upload_asset_binds_in_owner_and_skips_repeat(fix_pg, fix_context, tmp_path):
+def test_upload_asset_binds_in_owner_and_skips_repeat(fix_pg, fix_inherited_chain, tmp_path):
     """The asset goes to the context defining the parameter; a repeat run does nothing."""
-    pg, own, child = _inherited_pg(fix_pg, fix_context, "_ua")
+    own, child = fix_inherited_chain
+    pg = fix_pg.generate()
+    nipyapi.parameters.assign_context_to_process_group(pg, own.id)
     driver = tmp_path / "owner-driver.jar"
     driver.write_bytes(b"driver")
 
@@ -1423,10 +1365,10 @@ def test_upload_asset_binds_in_owner_and_skips_repeat(fix_pg, fix_context, tmp_p
     assert first["context_id"] == child.id
     assert first["uploaded"] == "true"
     assert first["parameter_updated"] == "true"
-    bound = _live_param(child.id, "Owned")
+    bound = conftest.live_parameter(child.id, "Owned")
     assert bound.referenced_assets[0].id == first["asset_id"]
-    assert bound.description == "kept"
-    assert _live_param(own.id, "Owned") is None
+    assert bound.description == conftest.test_owned_param_description
+    assert conftest.live_parameter(own.id, "Owned") is None
 
     again = ci.upload_asset(process_group_id=pg.id, file_path=str(driver), param_name="Owned")
     assert again["asset_id"] == first["asset_id"]
@@ -2841,23 +2783,10 @@ def test_apply_parameter_provider_connect(fix_param_provider, fix_pg, fix_contex
     assert alias.sensitive is True
 
 
-def _group_under_ancestor_service(fix_pg, fix_cont, ancestor_enabled):
-    """Inner group with an enabled service of its own, under an outer group with a service."""
-    import nipyapi
-    outer = fix_pg.generate(suffix='_outer')
-    inner = fix_pg.generate(parent_pg=outer, suffix='_inner')
-    ancestor_cs = fix_cont(parent_pg=outer)
-    own_cs = fix_cont(parent_pg=inner)
-    nipyapi.canvas.schedule_controller(own_cs, True, refresh=True)
-    if ancestor_enabled:
-        nipyapi.canvas.schedule_controller(ancestor_cs, True, refresh=True)
-    return inner, ancestor_cs, own_cs
-
-
-def test_start_flow_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch):
+def test_start_flow_ignores_ancestor_services(fix_nested_services, monkeypatch):
     """Starting a flow waits on its own services, not a disabled ancestor's."""
     import nipyapi
-    inner, ancestor_cs, own_cs = _group_under_ancestor_service(fix_pg, fix_cont, False)
+    inner, ancestor_cs, own_cs = fix_nested_services.generate(ancestor_enabled=False)
     nipyapi.canvas.schedule_controller(own_cs, False, refresh=True)
     monkeypatch.setattr(nipyapi.config, 'long_max_wait', 5)
 
@@ -2867,10 +2796,10 @@ def test_start_flow_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch):
     nipyapi.canvas.schedule_process_group(inner.id, False)
 
 
-def test_stop_flow_disable_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch):
+def test_stop_flow_disable_ignores_ancestor_services(fix_nested_services, monkeypatch):
     """Stopping a flow with disable waits on its own services, not an enabled ancestor's."""
     import nipyapi
-    inner, ancestor_cs, own_cs = _group_under_ancestor_service(fix_pg, fix_cont, True)
+    inner, ancestor_cs, own_cs = fix_nested_services.generate(ancestor_enabled=True)
     monkeypatch.setattr(nipyapi.config, 'long_max_wait', 5)
     try:
         result = ci.stop_flow(process_group_id=inner.id, disable_controllers=True)
@@ -2881,10 +2810,10 @@ def test_stop_flow_disable_ignores_ancestor_services(fix_pg, fix_cont, monkeypat
         nipyapi.canvas.schedule_controller(ancestor_cs, False, refresh=True)
 
 
-def test_cleanup_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch, caplog):
+def test_cleanup_ignores_ancestor_services(fix_nested_services, monkeypatch, caplog):
     """Cleanup disables and deletes the flow without waiting on an enabled ancestor service."""
     import nipyapi
-    inner, ancestor_cs, _own_cs = _group_under_ancestor_service(fix_pg, fix_cont, True)
+    inner, ancestor_cs, _own_cs = fix_nested_services.generate(ancestor_enabled=True)
     monkeypatch.setattr(nipyapi.config, 'long_max_wait', 5)
     try:
         with caplog.at_level('WARNING', logger='nipyapi.ci.cleanup'):
@@ -2895,9 +2824,9 @@ def test_cleanup_ignores_ancestor_services(fix_pg, fix_cont, monkeypatch, caplog
         nipyapi.canvas.schedule_controller(ancestor_cs, False, refresh=True)
 
 
-def test_get_status_counts_own_services_only(fix_pg, fix_cont):
+def test_get_status_counts_own_services_only(fix_nested_services):
     """A flow's status counts its own and descendant services, not an ancestor's."""
-    inner, _ancestor_cs, _own_cs = _group_under_ancestor_service(fix_pg, fix_cont, False)
+    inner, _ancestor_cs, _own_cs = fix_nested_services.generate(ancestor_enabled=False)
 
     result = ci.get_status(process_group_id=inner.id)
 

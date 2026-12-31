@@ -8,26 +8,6 @@ import nipyapi
 from nipyapi import bulletins, canvas, nifi
 
 
-# --- Test Helpers ---
-
-
-def create_test_bulletin(message, level='INFO', category='Test'):
-    """
-    Create a controller-level bulletin for testing.
-
-    Creates a FLOW_CONTROLLER type bulletin. These bulletins cannot be cleared
-    via API and expire automatically after 5 minutes.
-    """
-    bulletin_dto = nifi.BulletinDTO(
-        level=level,
-        category=category,
-        message=message,
-        source_type='FLOW_CONTROLLER'
-    )
-    bulletin_entity = nifi.BulletinEntity(bulletin=bulletin_dto)
-    return nifi.ControllerApi().create_bulletin(body=bulletin_entity)
-
-
 # --- Retrieval Tests ---
 
 
@@ -194,46 +174,9 @@ def test_format_timestamp_custom_format():
 class TestClearBulletins:
     """Tests for bulletin clearing functionality (requires NiFi 2.7.0+)."""
 
-    @pytest.fixture
-    def error_processor(self, fix_pg):
-        """Create a processor that generates error bulletins."""
-        pg = fix_pg.generate()
-
-        # Create a processor that will generate errors
-        proc_type = canvas.get_processor_type('InvokeHTTP')
-        proc = canvas.create_processor(
-            pg, proc_type, (100, 100), 'bulletin_test_http'
-        )
-
-        # Configure with invalid URL to generate errors
-        config = nifi.ProcessorConfigDTO(
-            properties={'Remote URL': 'http://localhost:99999/invalid'}
-        )
-        canvas.update_processor(proc, config)
-
-        # Create a GenerateFlowFile to feed it
-        gen_type = canvas.get_processor_type('GenerateFlowFile')
-        gen_proc = canvas.create_processor(
-            pg, gen_type, (100, 200), 'bulletin_test_gen'
-        )
-        gen_config = nifi.ProcessorConfigDTO(properties={'Batch Size': '1'})
-        canvas.update_processor(gen_proc, gen_config)
-
-        # Connect and auto-terminate failure
-        canvas.create_connection(gen_proc, proc, ['success'], 'success')
-
-        # Refresh to get latest state
-        proc = canvas.get_processor(proc.id, 'id')
-
-        yield {
-            'pg': pg,
-            'processor': proc,
-            'generator': gen_proc
-        }
-
-    def test_clear_processor_bulletins(self, error_processor):
+    def test_clear_processor_bulletins(self, fix_error_processor):
         """Test clearing bulletins for a processor."""
-        proc = error_processor['processor']
+        proc = fix_error_processor['processor']
 
         # Clear any existing bulletins
         result = bulletins.clear_processor_bulletins(proc.id)
@@ -241,9 +184,9 @@ class TestClearBulletins:
         # Should return a result entity
         assert result is not None
 
-    def test_clear_processor_bulletins_with_timestamp(self, error_processor):
+    def test_clear_processor_bulletins_with_timestamp(self, fix_error_processor):
         """Test clearing processor bulletins with specific timestamp."""
-        proc = error_processor['processor']
+        proc = fix_error_processor['processor']
 
         # Use a specific timestamp
         ts = datetime.now(timezone.utc)
@@ -251,11 +194,11 @@ class TestClearBulletins:
 
         assert result is not None
 
-    def test_clear_process_group_bulletins(self, error_processor):
+    def test_clear_process_group_bulletins(self, fix_error_processor):
         """Test clearing bulletins for a process group with component IDs."""
-        pg = error_processor['pg']
-        proc = error_processor['processor']
-        gen = error_processor['generator']
+        pg = fix_error_processor['pg']
+        proc = fix_error_processor['processor']
+        gen = fix_error_processor['generator']
 
         # NiFi API requires component_ids to be specified
         result = bulletins.clear_process_group_bulletins(
@@ -264,10 +207,10 @@ class TestClearBulletins:
 
         assert result is not None
 
-    def test_clear_process_group_bulletins_targeted(self, error_processor):
+    def test_clear_process_group_bulletins_targeted(self, fix_error_processor):
         """Test clearing bulletins for specific components in a PG."""
-        pg = error_processor['pg']
-        proc = error_processor['processor']
+        pg = fix_error_processor['pg']
+        proc = fix_error_processor['processor']
 
         result = bulletins.clear_process_group_bulletins(
             pg.id, component_ids=[proc.id]
@@ -276,7 +219,7 @@ class TestClearBulletins:
         assert result is not None
 
     @pytest.mark.parametrize("status", [400, 409])
-    def test_clear_process_group_bulletins_nothing_to_clear(self, error_processor, monkeypatch, status):
+    def test_clear_process_group_bulletins_nothing_to_clear(self, fix_error_processor, monkeypatch, status):
         """NiFi's nothing-to-clear refusal returns None whichever 4xx status reports it."""
         def refuse(*args, **kwargs):
             exc = nifi.rest.ApiException(status=status, reason="refused")
@@ -284,11 +227,11 @@ class TestClearBulletins:
             raise exc
 
         monkeypatch.setattr(nifi.FlowApi, "clear_bulletins1", refuse)
-        assert bulletins.clear_process_group_bulletins(error_processor['pg'].id) is None
+        assert bulletins.clear_process_group_bulletins(fix_error_processor['pg'].id) is None
 
-    def test_clear_all_bulletins(self, error_processor):
+    def test_clear_all_bulletins(self, fix_error_processor):
         """Test comprehensive bulletin clearing."""
-        pg = error_processor['pg']
+        pg = fix_error_processor['pg']
 
         result = bulletins.clear_all_bulletins(pg_id=pg.id)
 
@@ -324,20 +267,9 @@ class TestClearBulletins:
 class TestClearControllerServiceBulletins:
     """Tests for controller service bulletin clearing."""
 
-    @pytest.fixture
-    def controller_service(self, fix_pg):
-        """Create a controller service for testing."""
-        pg = fix_pg.generate()
-
-        # Create a controller service
-        cs_type = canvas.get_controller_type('StandardSSLContextService')
-        cs = canvas.create_controller(pg, cs_type, 'bulletin_test_ssl')
-
-        yield {'pg': pg, 'cs': cs}
-
-    def test_clear_controller_service_bulletins(self, controller_service):
+    def test_clear_controller_service_bulletins(self, fix_bulletin_controller_service):
         """Test clearing bulletins for a controller service."""
-        cs = controller_service['cs']
+        cs = fix_bulletin_controller_service['cs']
 
         result = bulletins.clear_controller_service_bulletins(cs.id)
 

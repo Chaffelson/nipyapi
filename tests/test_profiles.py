@@ -642,16 +642,10 @@ empty-profile:
             # CRITICAL: Re-authenticate to restore session state
             nipyapi.profiles.switch(conftest.ACTIVE_PROFILE, login=True)
 
-    @staticmethod
-    def _active_profile_as_dict():
-        """The active test profile's own keys, as a caller would pass them."""
-        profiles = nipyapi.profiles.load_profiles_from_file(conftest.ACTIVE_PROFILES_PATH)
-        return {k: v for k, v in profiles[conftest.ACTIVE_PROFILE].items() if v is not None}
-
     def test_switch_dict_connects(self):
         """A dict of profile keys connects and logs in like the named profile."""
         try:
-            label, _ = nipyapi.profiles.switch(self._active_profile_as_dict())
+            label, _ = nipyapi.profiles.switch(conftest.active_profile_as_dict())
 
             assert label is None
             assert nipyapi.canvas.get_root_pg_id()
@@ -679,7 +673,7 @@ empty-profile:
 
     def test_switch_dict_does_not_log_credentials(self, caplog):
         """Credentials in a dict do not appear in the switch logs."""
-        config = self._active_profile_as_dict()
+        config = conftest.active_profile_as_dict()
         secrets = [
             v for k, v in config.items()
             if isinstance(v, str) and v and any(s in k for s in ('pass', 'secret', 'token'))

@@ -123,7 +123,7 @@ make help           # See all available targets
 2. Check `__all__` at top of relevant module (`utils.py`, `canvas.py`, etc.)
 3. Grep function names that might serve your purpose
 4. Read docstrings to understand intent and edge cases handled
-5. For tests: check `tests/conftest.py` for fixtures, read an example test file first
+5. For tests: check `tests/conftest.py` for fixtures, read an example test file first. Fixtures and setup helpers live only in `tests/conftest.py`; test files contain tests. Need setup? Extend or add a `conftest.py` fixture built on the existing `fix_*` fixtures. Enforced by `resources/scripts/check_test_helpers.py` in `make lint` (CI) and pre-commit.
 
 See `docs/contributing.rst` → "Reuse Existing Code" for detailed guidance.
 

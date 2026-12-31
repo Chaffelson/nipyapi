@@ -1636,156 +1636,121 @@ def test_get_parameter_ownership_map_prefers_nearest_definition(fix_context):
         parameters.delete_parameter_context(parent_ctx)
 
 
-def _planner_chain(fix_context, suffix):
-    """A parent with Local, inheriting a child with Owned and sensitive Secret."""
-    child = fix_context.generate(name=conftest.test_parameter_context_name + "_plan_child" + suffix)
-    child.component.parameters = [
-        parameters.prepare_parameter("Owned", "a", description="owned here"),
-        parameters.prepare_parameter("Secret", "s", sensitive=True),
-    ]
-    parameters.update_parameter_context(child)
-    parent = parameters.create_parameter_context(
-        name=conftest.test_parameter_context_name + "_plan_parent" + suffix,
-        inherited_contexts=[child],
-    )
-    parameters.upsert_parameter_to_context(parent, parameters.prepare_parameter("Local", "x"))
-    return parent, child
-
-
-def _live(ctx_id, name):
-    ctx = parameters.get_parameter_context(ctx_id, identifier_type="id")
-    return next(
-        (p.parameter for p in ctx.component.parameters or [] if p.parameter.name == name), None
-    )
-
-
-def test_plan_parameter_changes_routes_and_skips(fix_context):
+def test_plan_parameter_changes_routes_and_skips(fix_inherited_chain):
     """Owner values go to the owner, unchanged ones are skipped, sensitive ones always written."""
-    parent, child = _planner_chain(fix_context, "_route")
-    try:
-        plan = parameters.plan_parameter_changes(
-            parent.id, owner_values={"Owned": "a", "Secret": "s", "Local": "y"}
-        )
-        actions = {e["parameter"]: (e["action"], e["context_id"]) for e in plan["entries"]}
-        assert actions == {
-            "Owned": ("UNCHANGED", child.id),
-            "Secret": ("UPDATE", child.id),
-            "Local": ("UPDATE", parent.id),
-        }
-        assert not plan["errors"]
-        assert all("value" not in e for e in plan["entries"])
-        by_name = {e["parameter"]: e for e in plan["entries"]}
-        assert by_name["Secret"]["inherited"] and not by_name["Local"]["inherited"]
-        assert "affects every context inheriting" in by_name["Secret"]["detail"]
-        assert "inherit" not in by_name["Local"]["detail"]
+    parent, child = fix_inherited_chain
+    plan = parameters.plan_parameter_changes(
+        parent.id, owner_values={"Owned": "a", "Secret": "s", "Local": "y"}
+    )
+    actions = {e["parameter"]: (e["action"], e["context_id"]) for e in plan["entries"]}
+    assert actions == {
+        "Owned": ("UNCHANGED", child.id),
+        "Secret": ("UPDATE", child.id),
+        "Local": ("UPDATE", parent.id),
+    }
+    assert not plan["errors"]
+    assert all("value" not in e for e in plan["entries"])
+    by_name = {e["parameter"]: e for e in plan["entries"]}
+    assert by_name["Secret"]["inherited"] and not by_name["Local"]["inherited"]
+    assert "affects every context inheriting" in by_name["Secret"]["detail"]
+    assert "inherit" not in by_name["Local"]["detail"]
 
-        with patch.object(
-            parameters, "update_parameter_context", wraps=parameters.update_parameter_context
-        ) as update:
-            modified = parameters.apply_parameter_changes(plan)
-        assert update.call_count == 2
-        assert sorted(modified) == sorted([child.id, parent.id])
-        assert _live(parent.id, "Local").value == "y"
-        assert _live(child.id, "Owned").description == "owned here"
-        assert _live(child.id, "Secret").sensitive
-    finally:
-        parameters.delete_parameter_context(parent)
+    with patch.object(
+        parameters, "update_parameter_context", wraps=parameters.update_parameter_context
+    ) as update:
+        modified = parameters.apply_parameter_changes(plan)
+    assert update.call_count == 2
+    assert sorted(modified) == sorted([child.id, parent.id])
+    assert conftest.live_parameter(parent.id, "Local").value == "y"
+    assert conftest.live_parameter(child.id, "Owned").description == conftest.test_owned_param_description
+    assert conftest.live_parameter(child.id, "Secret").sensitive
 
 
-def test_plan_parameter_changes_target_values(fix_context):
+def test_plan_parameter_changes_target_values(fix_inherited_chain):
     """Target values are written in the target, overriding with inherited sensitivity."""
-    parent, child = _planner_chain(fix_context, "_target")
-    try:
-        plan = parameters.plan_parameter_changes(
-            parent.id, target_values={"Owned": "b", "Secret": "t", "Local": "x", "New": 1}
-        )
-        actions = {e["parameter"]: (e["action"], e["context_id"]) for e in plan["entries"]}
-        assert actions == {
-            "Owned": ("OVERRIDE", parent.id),
-            "Secret": ("OVERRIDE", parent.id),
-            "Local": ("UNCHANGED", parent.id),
-            "New": ("CREATE", parent.id),
-        }
-        by_name = {e["parameter"]: e for e in plan["entries"]}
-        assert by_name["Owned"]["overrides"] == child.component.name
-        assert "will not apply" in by_name["Owned"]["detail"]
-        assert by_name["New"]["overrides"] is None
-        assert not any(e["inherited"] for e in plan["entries"])
-        parameters.apply_parameter_changes(plan)
-        assert _live(parent.id, "Owned").value == "b"
-        assert _live(parent.id, "Secret").sensitive
-        assert _live(parent.id, "New").value == "1"
-        assert _live(child.id, "Owned").value == "a"
-    finally:
-        parameters.delete_parameter_context(parent)
+    parent, child = fix_inherited_chain
+    plan = parameters.plan_parameter_changes(
+        parent.id, target_values={"Owned": "b", "Secret": "t", "Local": "x", "New": 1}
+    )
+    actions = {e["parameter"]: (e["action"], e["context_id"]) for e in plan["entries"]}
+    assert actions == {
+        "Owned": ("OVERRIDE", parent.id),
+        "Secret": ("OVERRIDE", parent.id),
+        "Local": ("UNCHANGED", parent.id),
+        "New": ("CREATE", parent.id),
+    }
+    by_name = {e["parameter"]: e for e in plan["entries"]}
+    assert by_name["Owned"]["overrides"] == child.component.name
+    assert "will not apply" in by_name["Owned"]["detail"]
+    assert by_name["New"]["overrides"] is None
+    assert not any(e["inherited"] for e in plan["entries"])
+    parameters.apply_parameter_changes(plan)
+    assert conftest.live_parameter(parent.id, "Owned").value == "b"
+    assert conftest.live_parameter(parent.id, "Secret").sensitive
+    assert conftest.live_parameter(parent.id, "New").value == "1"
+    assert conftest.live_parameter(child.id, "Owned").value == "a"
 
 
-def test_plan_parameter_changes_errors_write_nothing(fix_context):
+def test_plan_parameter_changes_errors_write_nothing(fix_inherited_chain):
     """Unknown or repeated names are errors and the plan cannot be applied."""
-    parent, _child = _planner_chain(fix_context, "_errors")
-    try:
-        plan = parameters.plan_parameter_changes(
-            parent.id, owner_values={"Missing": "v", "Local": "z"}, target_values={"Local": "z"}
-        )
-        assert any("'Missing' not found" in e for e in plan["errors"])
-        assert any("'Local' is declared more than once" in e for e in plan["errors"])
-        with pytest.raises(ValueError, match="Parameter plan has errors"):
-            parameters.apply_parameter_changes(plan)
-        assert _live(parent.id, "Local").value == "x"
-
-        split = parameters.plan_parameter_changes(
-            parent.id, owner_values={"Owned": "b"}, target_values={"Owned": "c"}
-        )
-        assert not split["errors"]
-        assert sorted(e["context_id"] for e in split["entries"]) == sorted([parent.id, _child.id])
-    finally:
-        parameters.delete_parameter_context(parent)
-
-
-def test_plan_parameter_changes_asset_binding(fix_context):
-    """Asset entries bind in the chosen context and are skipped once bound."""
-    parent, child = _planner_chain(fix_context, "_asset")
-    asset = parameters.upload_asset(child.id, file_bytes=b"jar", filename="plan-driver.jar")
-    try:
-        plan = parameters.plan_parameter_changes(parent.id, owner_values={"Owned": asset})
-        assert [(e["action"], e["context_id"]) for e in plan["entries"]] == [("BIND", child.id)]
+    parent, _child = fix_inherited_chain
+    plan = parameters.plan_parameter_changes(
+        parent.id, owner_values={"Missing": "v", "Local": "z"}, target_values={"Local": "z"}
+    )
+    assert any("'Missing' not found" in e for e in plan["errors"])
+    assert any("'Local' is declared more than once" in e for e in plan["errors"])
+    with pytest.raises(ValueError, match="Parameter plan has errors"):
         parameters.apply_parameter_changes(plan)
-        bound = _live(child.id, "Owned")
-        assert bound.referenced_assets[0].id == asset["id"]
-        assert bound.description == "owned here"
-        assert parameters.get_parameter_ownership_map(parent.id)["Owned"]["asset_id"] == asset["id"]
+    assert conftest.live_parameter(parent.id, "Local").value == "x"
 
-        # NiFi's own reference type is accepted as well as the upload_asset dict
-        again = parameters.plan_parameter_changes(
-            parent.id, owner_values={"Owned": bound.referenced_assets[0]}
-        )
-        assert [e["action"] for e in again["entries"]] == ["UNCHANGED"]
-        assert not again["changes"]
+    split = parameters.plan_parameter_changes(
+        parent.id, owner_values={"Owned": "b"}, target_values={"Owned": "c"}
+    )
+    assert not split["errors"]
+    assert sorted(e["context_id"] for e in split["entries"]) == sorted([parent.id, _child.id])
 
-        replace = parameters.plan_parameter_changes(parent.id, owner_values={"Owned": "a"})
-        assert [e["action"] for e in replace["entries"]] == ["UPDATE"]
-        assert "replaces the reference" in replace["warnings"][0]
 
-        created = parameters.plan_parameter_changes(parent.id, target_values={"Driver": asset})
-        assert [(e["action"], e["context_id"]) for e in created["entries"]] == [
-            ("CREATE", parent.id)
-        ]
-        overridden = parameters.plan_parameter_changes(parent.id, target_values={"Owned": asset})
-        assert [(e["action"], e["context_id"]) for e in overridden["entries"]] == [
-            ("OVERRIDE", parent.id)
-        ]
-        # NiFi refuses an asset on a sensitive parameter, so the plan errors first
-        for kwarg in ("owner_values", "target_values"):
-            refused = parameters.plan_parameter_changes(parent.id, **{kwarg: {"Secret": asset}})
-            assert "cannot reference assets" in refused["errors"][0]
-            assert not refused["changes"]
-        # One asset per parameter, and a reference needs both id and name
-        with pytest.raises(ValueError, match="not a list"):
-            parameters.plan_parameter_changes(parent.id, owner_values={"Owned": [asset]})
-        with pytest.raises(ValueError, match="needs 'id' and 'name'"):
-            parameters.plan_parameter_changes(parent.id, owner_values={"Owned": {"id": "x"}})
-    finally:
-        parameters.delete_parameter_context(parent)
+def test_plan_parameter_changes_asset_binding(fix_inherited_chain):
+    """Asset entries bind in the chosen context and are skipped once bound."""
+    parent, child = fix_inherited_chain
+    asset = parameters.upload_asset(child.id, file_bytes=b"jar", filename="plan-driver.jar")
+    plan = parameters.plan_parameter_changes(parent.id, owner_values={"Owned": asset})
+    assert [(e["action"], e["context_id"]) for e in plan["entries"]] == [("BIND", child.id)]
+    parameters.apply_parameter_changes(plan)
+    bound = conftest.live_parameter(child.id, "Owned")
+    assert bound.referenced_assets[0].id == asset["id"]
+    assert bound.description == conftest.test_owned_param_description
+    assert parameters.get_parameter_ownership_map(parent.id)["Owned"]["asset_id"] == asset["id"]
+
+    # NiFi's own reference type is accepted as well as the upload_asset dict
+    again = parameters.plan_parameter_changes(
+        parent.id, owner_values={"Owned": bound.referenced_assets[0]}
+    )
+    assert [e["action"] for e in again["entries"]] == ["UNCHANGED"]
+    assert not again["changes"]
+
+    replace = parameters.plan_parameter_changes(parent.id, owner_values={"Owned": "a"})
+    assert [e["action"] for e in replace["entries"]] == ["UPDATE"]
+    assert "replaces the reference" in replace["warnings"][0]
+
+    created = parameters.plan_parameter_changes(parent.id, target_values={"Driver": asset})
+    assert [(e["action"], e["context_id"]) for e in created["entries"]] == [
+        ("CREATE", parent.id)
+    ]
+    overridden = parameters.plan_parameter_changes(parent.id, target_values={"Owned": asset})
+    assert [(e["action"], e["context_id"]) for e in overridden["entries"]] == [
+        ("OVERRIDE", parent.id)
+    ]
+    # NiFi refuses an asset on a sensitive parameter, so the plan errors first
+    for kwarg in ("owner_values", "target_values"):
+        refused = parameters.plan_parameter_changes(parent.id, **{kwarg: {"Secret": asset}})
+        assert "cannot reference assets" in refused["errors"][0]
+        assert not refused["changes"]
+    # One asset per parameter, and a reference needs both id and name
+    with pytest.raises(ValueError, match="not a list"):
+        parameters.plan_parameter_changes(parent.id, owner_values={"Owned": [asset]})
+    with pytest.raises(ValueError, match="needs 'id' and 'name'"):
+        parameters.plan_parameter_changes(parent.id, owner_values={"Owned": {"id": "x"}})
 
 
 def test_update_parameter_in_context(fix_context):

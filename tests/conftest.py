@@ -701,6 +701,130 @@ def fixture_inherited_context_hierarchy(request, fix_pg, fix_context):
     )
 
 
+test_owned_param_description = "owned here"
+
+
+@pytest.fixture(name='fix_inherited_chain')
+def fixture_inherited_chain(fix_context):
+    """A parent holding Local, inheriting a child holding Owned and sensitive Secret."""
+    FixtureInheritedChain = namedtuple('FixtureInheritedChain', ('parent', 'child'))
+    child = fix_context.generate(name=test_parameter_context_name + "_chain_child")
+    child.component.parameters = [
+        nipyapi.parameters.prepare_parameter("Owned", "a", description=test_owned_param_description),
+        nipyapi.parameters.prepare_parameter("Secret", "s", sensitive=True),
+    ]
+    nipyapi.parameters.update_parameter_context(child)
+    parent = nipyapi.parameters.create_parameter_context(
+        name=test_parameter_context_name + "_chain_parent", inherited_contexts=[child])
+    nipyapi.parameters.upsert_parameter_to_context(
+        parent, nipyapi.parameters.prepare_parameter("Local", "x"))
+    return FixtureInheritedChain(parent=parent, child=child)
+
+
+def live_parameter(ctx_id, name):
+    """Return the named parameter as currently held by the context, or None."""
+    ctx = nipyapi.parameters.get_parameter_context(ctx_id, identifier_type="id")
+    return next(
+        (p.parameter for p in ctx.component.parameters or [] if p.parameter.name == name), None
+    )
+
+
+@pytest.fixture(name='fix_nested_services')
+def fixture_nested_services(fix_pg, fix_cont):
+    """Inner group with an enabled service of its own, under an outer group with a service."""
+    FixtureNestedServices = namedtuple('FixtureNestedServices', ('inner', 'ancestor_cs', 'own_cs'))
+
+    class Dummy:
+        def generate(self, ancestor_enabled=True):
+            outer = fix_pg.generate(suffix='_outer')
+            inner = fix_pg.generate(parent_pg=outer, suffix='_inner')
+            ancestor_cs = fix_cont(parent_pg=outer)
+            own_cs = fix_cont(parent_pg=inner)
+            nipyapi.canvas.schedule_controller(own_cs, True, refresh=True)
+            if ancestor_enabled:
+                nipyapi.canvas.schedule_controller(ancestor_cs, True, refresh=True)
+            return FixtureNestedServices(inner=inner, ancestor_cs=ancestor_cs, own_cs=own_cs)
+
+    return Dummy()
+
+
+def create_test_bulletin(message, level='INFO', category='Test'):
+    """Create a controller-level bulletin; these cannot be cleared and expire after 5 minutes."""
+    bulletin_dto = nipyapi.nifi.BulletinDTO(
+        level=level,
+        category=category,
+        message=message,
+        source_type='FLOW_CONTROLLER'
+    )
+    bulletin_entity = nipyapi.nifi.BulletinEntity(bulletin=bulletin_dto)
+    return nipyapi.nifi.ControllerApi().create_bulletin(body=bulletin_entity)
+
+
+@pytest.fixture(name='fix_error_processor')
+def fixture_error_processor(fix_pg):
+    """An InvokeHTTP processor with an invalid URL, fed by a GenerateFlowFile."""
+    pg = fix_pg.generate()
+    proc_type = nipyapi.canvas.get_processor_type('InvokeHTTP')
+    proc = nipyapi.canvas.create_processor(pg, proc_type, (100, 100), 'bulletin_test_http')
+    nipyapi.canvas.update_processor(proc, nipyapi.nifi.ProcessorConfigDTO(
+        properties={'Remote URL': 'http://localhost:99999/invalid'}
+    ))
+    gen_type = nipyapi.canvas.get_processor_type('GenerateFlowFile')
+    gen_proc = nipyapi.canvas.create_processor(pg, gen_type, (100, 200), 'bulletin_test_gen')
+    nipyapi.canvas.update_processor(gen_proc, nipyapi.nifi.ProcessorConfigDTO(properties={'Batch Size': '1'}))
+    nipyapi.canvas.create_connection(gen_proc, proc, ['success'], 'success')
+    proc = nipyapi.canvas.get_processor(proc.id, 'id')
+    return {'pg': pg, 'processor': proc, 'generator': gen_proc}
+
+
+@pytest.fixture(name='fix_bulletin_controller_service')
+def fixture_bulletin_controller_service(fix_pg):
+    """An SSL context service in a fresh process group."""
+    pg = fix_pg.generate()
+    cs_type = nipyapi.canvas.get_controller_type('StandardSSLContextService')
+    cs = nipyapi.canvas.create_controller(pg, cs_type, 'bulletin_test_ssl')
+    return {'pg': pg, 'cs': cs}
+
+
+def remove_test_param_inheritance_contexts():
+    """Delete contexts deployed by the param inheritance flow, in passes for inheritance order."""
+    for _ in range(3):
+        for ctx in nipyapi.parameters.list_all_parameter_contexts():
+            if 'nipyapi_test_param' in ctx.component.name:
+                try:
+                    nipyapi.parameters.delete_parameter_context(ctx)
+                except Exception:
+                    pass  # May fail due to inheritance order, retry next pass
+
+
+def active_profile_as_dict():
+    """The active test profile's own keys, as a caller would pass them."""
+    profiles = nipyapi.profiles.load_profiles_from_file(ACTIVE_PROFILES_PATH)
+    return {k: v for k, v in profiles[ACTIVE_PROFILE].items() if v is not None}
+
+
+NIFI_ADO_ENV_VARS = (
+    "NIFI_ADO_TENANT_ID",
+    "NIFI_ADO_CLIENT_ID",
+    "NIFI_ADO_CLIENT_SECRET",
+    "NIFI_ADO_ORG",
+    "NIFI_ADO_PROJECT",
+    "NIFI_ADO_REPO",
+)
+
+
+@pytest.fixture(name='fix_cleared_ado_env')
+def fixture_cleared_ado_env():
+    """Clear the NIFI_ADO_* environment variables for the test, restoring them afterwards."""
+    saved = {k: os.environ.pop(k, None) for k in NIFI_ADO_ENV_VARS}
+    yield
+    for key, value in saved.items():
+        if value is not None:
+            os.environ[key] = value
+        else:
+            os.environ.pop(key, None)
+
+
 @pytest.fixture(name='fix_funnel')
 def fixture_funnel(request):
     class Dummy:

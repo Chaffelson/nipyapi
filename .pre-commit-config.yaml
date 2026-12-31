@@ -45,3 +45,8 @@ repos:
         files: ^nipyapi/.*\.py$
         exclude: ^nipyapi/(nifi|registry|_version\.py)
         args: [--rcfile=pylintrc]
+      - id: test-helpers-in-conftest
+        name: fixtures and helpers only in tests/conftest.py
+        entry: python resources/scripts/check_test_helpers.py
+        language: system
+        files: ^tests/test_.*\.py$

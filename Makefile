@@ -192,6 +192,8 @@ lint: ## run all linting checks (flake8 + pylint on core nipyapi files only)
 	flake8 nipyapi/ --config=setup.cfg --exclude=nipyapi/nifi,nipyapi/registry,nipyapi/_version.py
 	@echo "Running pylint..."
 	pylint nipyapi/ --rcfile=pylintrc --ignore=nifi,registry,_version.py
+	@echo "Checking tests keep fixtures and helpers in conftest.py..."
+	python resources/scripts/check_test_helpers.py
 	@echo "All linting checks passed"
 
 flake8: ## run flake8 linter on core nipyapi files

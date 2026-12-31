@@ -993,22 +993,7 @@ def test_deploy_git_flow_parameter_context_keep_existing(fix_deployed_git_flow_s
 
     # Cleanup: delete pg2 and contexts
     canvas.delete_process_group(pg2, force=True)
-    _cleanup_param_inheritance_contexts()
-
-
-def _cleanup_param_inheritance_contexts():
-    """Clean up parameter contexts created by param inheritance tests.
-
-    Deletes in multiple passes to handle inheritance order.
-    """
-    # Multiple passes to handle parent->child dependencies
-    for _ in range(3):
-        for ctx in nipyapi.parameters.list_all_parameter_contexts():
-            if 'nipyapi_test_param' in ctx.component.name:
-                try:
-                    nipyapi.parameters.delete_parameter_context(ctx)
-                except Exception:
-                    pass  # May fail due to inheritance order, retry next pass
+    conftest.remove_test_param_inheritance_contexts()
 
 
 def test_deploy_git_flow_parameter_context_replace(fix_deployed_git_flow_shared):
@@ -1057,7 +1042,7 @@ def test_deploy_git_flow_parameter_context_replace(fix_deployed_git_flow_shared)
     # Cleanup: delete both PGs and contexts
     canvas.delete_process_group(pg1, force=True)
     canvas.delete_process_group(pg2, force=True)
-    _cleanup_param_inheritance_contexts()
+    conftest.remove_test_param_inheritance_contexts()
 
 
 def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_git_flow_shared):
@@ -1104,7 +1089,7 @@ def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_gi
 
     # Cleanup: delete PG and contexts
     canvas.delete_process_group(pg, force=True)
-    _cleanup_param_inheritance_contexts()
+    conftest.remove_test_param_inheritance_contexts()
 
 
 def test_deploy_git_registry_flow_with_name(fix_deployed_git_flow_shared):
