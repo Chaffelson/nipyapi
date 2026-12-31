@@ -784,8 +784,9 @@ def create_parameter_context(name, description=None, parameters=None, inherited_
 def ensure_parameter_context(name, description=None):
     """Get or create a parameter context by exact name.
 
-    An existing context is returned unchanged, so description only applies when
-    the context is created.
+    NiFi refuses a second context with a name already in use, so the name
+    identifies one context. An existing context is returned unchanged, so
+    description only applies when the context is created.
 
     Args:
         name (str): Exact context name.
@@ -793,15 +794,8 @@ def ensure_parameter_context(name, description=None):
 
     Returns:
         ParameterContextEntity: The existing or created context.
-
-    Raises:
-        ValueError: Several contexts have the name.
     """
     live = get_parameter_context(name, identifier_type="name", greedy=False)
-    if isinstance(live, list):
-        raise ValueError(
-            "Found {0} parameter contexts named {1}; expected one".format(len(live), name)
-        )
     return live or create_parameter_context(name, description=description)
 
 

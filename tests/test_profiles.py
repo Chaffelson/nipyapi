@@ -680,10 +680,17 @@ empty-profile:
     def test_switch_dict_does_not_log_credentials(self, caplog):
         """Credentials in a dict do not appear in the switch logs."""
         config = self._active_profile_as_dict()
+        secrets = [
+            v for k, v in config.items()
+            if isinstance(v, str) and v and any(s in k for s in ('pass', 'secret', 'token'))
+        ]
+        if not secrets:
+            pytest.skip("Active profile has no secret values to check")
         try:
             with caplog.at_level('DEBUG', logger='nipyapi.profiles'):
                 nipyapi.profiles.switch(config)
-            assert config['nifi_pass'] not in caplog.text
+            for secret in secrets:
+                assert secret not in caplog.text
         finally:
             nipyapi.profiles.switch(conftest.ACTIVE_PROFILE, login=True)
 

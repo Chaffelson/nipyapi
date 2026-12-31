@@ -103,7 +103,7 @@ def test_create_parameter_provider_rejected(fix_param_provider):
 
 
 def test_ensure_parameter_context(fix_context):
-    """A missing context is created; an existing one is returned by exact name; several raise."""
+    """A missing context is created; an existing one is returned by exact name."""
     name = conftest.test_parameter_context_name + '_ensure'
     longer = fix_context.generate(name + '_old')
     created = parameters.ensure_parameter_context(name, description='made here')
@@ -112,9 +112,6 @@ def test_ensure_parameter_context(fix_context):
     again = parameters.ensure_parameter_context(name, description='ignored')
     assert again.id == created.id
     assert again.component.description == 'made here'
-    fix_context.generate(name)
-    with pytest.raises(ValueError, match="Found 2 parameter contexts named"):
-        parameters.ensure_parameter_context(name)
 
 
 def test_ensure_parameter_provider_creates(fix_param_provider):
