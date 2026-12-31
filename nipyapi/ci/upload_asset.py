@@ -1,20 +1,17 @@
 """Upload an asset to a parameter context."""
 
-import hashlib
 import logging
 import os
-import urllib.parse
 from typing import Optional
 
-import requests
-
 import nipyapi
+
+from ._parameter_plan import apply_changes, ensure_asset, plan_changes, read_asset, resolve_context
 
 log = logging.getLogger(__name__)
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-# pylint: disable=too-many-branches,too-many-statements
 def upload_asset(
     process_group_id: Optional[str] = None,
     context_id: Optional[str] = None,
@@ -101,18 +98,7 @@ def upload_asset(
             + "(or set NIFI_ASSET_FILE_PATH or NIFI_ASSET_URL)"
         )
 
-    # Resolve context ID from process group if needed
-    if context_id is None:
-        log.info("Finding parameter context from process group %s", process_group_id)
-        pg = nipyapi.canvas.get_process_group(process_group_id, identifier_type="id")
-        if pg is None:
-            raise ValueError(f"Process group not found: {process_group_id}")
-        if not pg.component.parameter_context:
-            raise ValueError(f"Process group '{pg.component.name}' has no parameter context")
-        context_id = pg.component.parameter_context.id
-    ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-    if ctx is None:
-        raise ValueError(f"Parameter context not found: {context_id}")
+    ctx = resolve_context(process_group_id, context_id)
     if file_path and not os.path.exists(file_path):
         raise ValueError(f"File not found: {file_path}")
 
@@ -125,68 +111,8 @@ def upload_asset(
             asset_context_id, asset_context_name = owner["context_id"], owner["context_name"]
     log.info("Using parameter context: %s (%s)", asset_context_name, asset_context_id)
 
-    if filename is None:
-        if url:
-            filename = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
-        else:
-            filename = os.path.basename(file_path)
-
-    if url:
-        # Asset URLs can carry credentials or tokens, so logs and errors name the file only
-        if urllib.parse.urlparse(url).scheme.lower() not in ("http", "https"):
-            raise ValueError("Asset URL must use http or https")
-        log.info("Downloading '%s'", filename)
-        limit = nipyapi.config.asset_download_max_bytes
-        too_large = f"Asset download exceeds the {limit}-byte limit"
-        try:
-            with requests.get(url, stream=True, timeout=nipyapi.config.long_max_wait) as response:
-                if not response.ok:
-                    raise ValueError(
-                        f"Failed to download '{filename}': HTTP {response.status_code}"
-                    )
-                if int(response.headers.get("Content-Length") or 0) > limit:
-                    raise ValueError(too_large)
-                data = bytearray()
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise ValueError(too_large)
-        except requests.RequestException as e:
-            raise ValueError(f"Failed to download '{filename}': {type(e).__name__}") from None
-        file_bytes = bytes(data)
-    else:
-        log.info("Reading from file: %s", file_path)
-        with open(file_path, "rb") as f:
-            file_bytes = f.read()
-
-    # NiFi's asset digest is the SHA-256 of its content
-    digest = hashlib.sha256(file_bytes).hexdigest()
-    existing = next(
-        (
-            a
-            for a in nipyapi.parameters.list_assets(asset_context_id)
-            if a["name"] == filename and not a["missing_content"] and a["digest"] == digest
-        ),
-        None,
-    )
-    if existing:
-        log.info(
-            "Asset '%s' with this content already in context %s; skipping upload",
-            filename,
-            asset_context_id,
-        )
-        asset = existing
-    else:
-        log.info(
-            "Uploading asset '%s' (%d bytes) to context %s",
-            filename,
-            len(file_bytes),
-            asset_context_id,
-        )
-        asset = nipyapi.parameters.upload_asset(
-            context_id=asset_context_id, file_bytes=file_bytes, filename=filename
-        )
-        log.info("Uploaded asset: %s (%s)", asset["name"], asset["id"])
+    filename, file_bytes = read_asset(file_path, url, filename)
+    asset, uploaded = ensure_asset(asset_context_id, filename, file_bytes)
 
     result = {
         "asset_id": asset["id"],
@@ -194,7 +120,7 @@ def upload_asset(
         "asset_digest": asset["digest"],
         "context_id": asset_context_id,
         "context_name": asset_context_name,
-        "uploaded": str(not existing).lower(),
+        "uploaded": str(uploaded).lower(),
         "parameter_updated": "false",
     }
 
@@ -203,12 +129,12 @@ def upload_asset(
     result["parameter_name"] = param_name
 
     binding = {param_name: asset}
-    plan = nipyapi.parameters.plan_parameter_changes(
+    plan = plan_changes(
         ctx.id,
         owner_values=binding if owner else None,
         target_values=None if owner else binding,
     )
-    updated = nipyapi.parameters.apply_parameter_changes(plan)
+    updated = apply_changes(plan)
     result["parameter_updated"] = str(bool(updated)).lower()
     if updated:
         log.info("Updated parameter '%s' to reference '%s'", param_name, asset["name"])

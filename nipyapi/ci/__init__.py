@@ -23,6 +23,7 @@ Profile resolution:
 """
 
 from .apply_parameter_provider import apply_parameter_provider
+from .apply_parameters import apply_parameters
 from .change_flow_version import change_flow_version
 from .cleanup import cleanup
 from .commit_flow import commit_flow
@@ -64,6 +65,7 @@ __all__ = [
     "detach_flow",
     "configure_params",
     "configure_inherited_params",
+    "apply_parameters",
     "export_parameters",
     "change_flow_version",
     "revert_flow",

@@ -8,6 +8,8 @@ from typing import Any, Dict, Optional, Union
 
 import nipyapi
 
+from ._parameter_plan import apply_changes, plan_changes
+
 log = logging.getLogger(__name__)
 
 
@@ -63,11 +65,11 @@ def configure_params(
             "Attach a parameter context before configuring parameters."
         )
 
-    plan = nipyapi.parameters.plan_parameter_changes(
+    plan = plan_changes(
         pg.component.parameter_context.id,
         target_values={k: None if v is None else str(v) for k, v in parameters.items()},
     )
-    nipyapi.parameters.apply_parameter_changes(plan)
+    apply_changes(plan)
 
     updated = [e["parameter"] for e in plan["entries"] if e["action"] != "UNCHANGED"]
     log.info("Updated %d parameter(s): %s", len(updated), ", ".join(updated))

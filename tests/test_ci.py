@@ -1,6 +1,7 @@
 """Tests for `nipyapi.ci` module."""
 
 import hashlib
+import json
 import os
 from urllib.parse import urlparse
 
@@ -9,6 +10,7 @@ from unittest.mock import patch, MagicMock
 
 import nipyapi
 from nipyapi import ci
+from nipyapi.ci import _parameter_plan
 from tests import conftest
 
 
@@ -1428,7 +1430,7 @@ def test_upload_asset_download_size_limit(fix_context):
     response.iter_content.return_value = [b"x" * 6, b"x" * 6]
     response.__enter__.return_value = response
     with patch.object(nipyapi.config, "asset_download_max_bytes", 10), patch(
-        "nipyapi.ci.upload_asset.requests.get", return_value=response
+        "nipyapi.ci._parameter_plan.requests.get", return_value=response
     ) as get:
         with pytest.raises(ValueError, match="exceeds the 10-byte limit"):
             ci.upload_asset(context_id=ctx.id, url="https://example.invalid/big.jar")
@@ -1447,11 +1449,11 @@ def test_upload_asset_download_errors_hide_url(fix_context, caplog):
     failed = MagicMock(ok=False, status_code=403)
     failed.__enter__.return_value = failed
     caplog.set_level(logging.DEBUG)
-    with patch("nipyapi.ci.upload_asset.requests.get", return_value=failed):
+    with patch("nipyapi.ci._parameter_plan.requests.get", return_value=failed):
         with pytest.raises(ValueError, match="'drv.jar': HTTP 403") as denied:
             ci.upload_asset(context_id=ctx.id, url=url)
     with patch(
-        "nipyapi.ci.upload_asset.requests.get",
+        "nipyapi.ci._parameter_plan.requests.get",
         side_effect=requests.ConnectionError(f"cannot reach {url}"),
     ):
         with pytest.raises(ValueError, match="'drv.jar': ConnectionError") as unreachable:
@@ -1459,6 +1461,225 @@ def test_upload_asset_download_errors_hide_url(fix_context, caplog):
     for text in (str(denied.value), str(unreachable.value), caplog.text):
         assert "secret" not in text and "token" not in text
     assert unreachable.value.__cause__ is None
+
+
+def test_apply_parameters_routes_and_skips(fix_inherited_chain):
+    """Parameters go to their owner, unchanged ones are skipped, sensitive ones always written."""
+    parent, child = fix_inherited_chain
+    with patch.object(
+        nipyapi.parameters,
+        "update_parameter_context",
+        wraps=nipyapi.parameters.update_parameter_context,
+    ) as update:
+        result = ci.apply_parameters(
+            context_id=parent.id, parameters={"Owned": "a", "Secret": "s", "Local": "y"}
+        )
+    actions = {e["parameter"]: (e["action"], e["context_id"]) for e in result["plan"]}
+    assert actions == {
+        "Owned": ("UNCHANGED", child.id),
+        "Secret": ("UPDATE", child.id),
+        "Local": ("UPDATE", parent.id),
+    }
+    assert "errors" not in result
+    assert all("value" not in e for e in result["plan"])
+    by_name = {e["parameter"]: e for e in result["plan"]}
+    assert by_name["Secret"]["inherited"] and not by_name["Local"]["inherited"]
+    assert by_name["Secret"]["context_name"] == child.component.name
+    assert "affects every context inheriting" in by_name["Secret"]["detail"]
+    assert "inherit" not in by_name["Local"]["detail"]
+    assert update.call_count == 2
+    assert result["contexts_modified"] == "2"
+    assert result["parameters_updated"] == "2"
+    assert result["parameters_unchanged"] == "1"
+    assert conftest.live_parameter(parent.id, "Local").value == "y"
+    assert conftest.live_parameter(child.id, "Owned").description == conftest.test_owned_param_description
+    assert conftest.live_parameter(child.id, "Secret").sensitive
+
+
+def test_apply_parameters_overrides(fix_inherited_chain):
+    """Overrides are written in the target, with the inherited sensitivity."""
+    parent, child = fix_inherited_chain
+    result = ci.apply_parameters(
+        context_id=parent.id,
+        overrides={"Owned": "b", "Secret": "t", "Local": "x", "New": 1},
+    )
+    actions = {e["parameter"]: (e["action"], e["context_id"]) for e in result["plan"]}
+    assert actions == {
+        "Owned": ("OVERRIDE", parent.id),
+        "Secret": ("OVERRIDE", parent.id),
+        "Local": ("UNCHANGED", parent.id),
+        "New": ("CREATE", parent.id),
+    }
+    by_name = {e["parameter"]: e for e in result["plan"]}
+    assert by_name["Owned"]["overrides"] == child.component.name
+    assert "will not apply" in by_name["Owned"]["detail"]
+    assert by_name["New"]["overrides"] is None
+    assert not any(e["inherited"] for e in result["plan"])
+    assert conftest.live_parameter(parent.id, "Owned").value == "b"
+    assert conftest.live_parameter(parent.id, "Secret").sensitive
+    assert conftest.live_parameter(parent.id, "New").value == "1"
+    assert conftest.live_parameter(child.id, "Owned").value == "a"
+
+
+def test_apply_parameters_plan_errors_write_nothing(fix_inherited_chain, fix_context):
+    """Unknown or repeated names are errors and no values are written; inheritance is."""
+    parent, child = fix_inherited_chain
+    extra = fix_context.generate(name=conftest.test_parameter_context_name + "_extra")
+    result = ci.apply_parameters(
+        context_id=parent.id,
+        inherited_contexts=[extra.component.name],
+        parameters={"Missing": "v", "Local": "z"},
+        overrides={"Local": "z"},
+    )
+    assert "'Missing' not found" in result["errors"]
+    assert "'Local' is declared more than once" in result["errors"]
+    assert result["parameters_updated"] == "0"
+    assert result["contexts_modified"] == "0"
+    assert conftest.live_parameter(parent.id, "Local").value == "x"
+    assert result["inherited_added"] == [extra.component.name]
+    live = nipyapi.parameters.get_parameter_context(parent.id, identifier_type="id")
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [child.id, extra.id]
+
+    split = ci.apply_parameters(
+        context_id=parent.id, parameters={"Owned": "b"}, overrides={"Owned": "c"}
+    )
+    assert "errors" not in split
+    assert sorted(e["context_id"] for e in split["plan"]) == sorted([parent.id, child.id])
+
+
+def test_apply_parameters_inherits_and_skips_present(fix_inherited_chain, fix_context):
+    """Inherited contexts are appended once, by name or ID, and their parameters are then known."""
+    parent, child = fix_inherited_chain
+    extra = fix_context.generate(name=conftest.test_parameter_context_name + "_extra")
+    nipyapi.parameters.upsert_parameter_to_context(
+        extra, nipyapi.parameters.prepare_parameter("Extra", "e")
+    )
+    result = ci.apply_parameters(
+        context_id=parent.id,
+        inherited_contexts=json.dumps([child.component.name, extra.component.name]),
+        parameters={"Extra": "f"},
+    )
+    assert result["inherited_added"] == [extra.component.name]
+    assert [(e["action"], e["context_id"]) for e in result["plan"]] == [("UPDATE", extra.id)]
+    assert conftest.live_parameter(extra.id, "Extra").value == "f"
+    live = nipyapi.parameters.get_parameter_context(parent.id, identifier_type="id")
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [child.id, extra.id]
+
+    with patch.object(nipyapi.parameters, "set_inherited_parameter_contexts") as inherit:
+        again = ci.apply_parameters(context_id=parent.id, inherited_contexts=[extra.id])
+    inherit.assert_not_called()
+    assert again["inherited_added"] == []
+
+    with pytest.raises(ValueError):
+        ci.apply_parameters(context_id=parent.id, inherited_contexts=["no such context"])
+
+
+def test_apply_parameters_asset_binds_in_owner(fix_pg, fix_inherited_chain, tmp_path):
+    """Through a process group, an asset goes to the context defining its parameter, once."""
+    own, child = fix_inherited_chain
+    pg = fix_pg.generate()
+    nipyapi.parameters.assign_context_to_process_group(pg, own.id)
+    driver = tmp_path / "apply-driver.jar"
+    driver.write_bytes(b"driver")
+    assets = [{"parameter": "Owned", "file_path": str(driver)}]
+
+    first = ci.apply_parameters(process_group_id=pg.id, assets=assets)
+    assert first["context_id"] == own.id
+    by_param = {a["parameter"]: a for a in first["assets"]}
+    assert by_param["Owned"]["uploaded"] == "true"
+    assert by_param["Owned"]["context"] == child.component.name
+    actions = {e["parameter"]: (e["action"], e["context_id"]) for e in first["plan"]}
+    assert actions == {"Owned": ("BIND", child.id)}
+    bound = conftest.live_parameter(child.id, "Owned")
+    assert bound.referenced_assets[0].id == by_param["Owned"]["asset_id"]
+    assert bound.description == conftest.test_owned_param_description
+    assert conftest.live_parameter(own.id, "Owned") is None
+
+    again = ci.apply_parameters(process_group_id=pg.id, assets=assets)
+    assert [a["uploaded"] for a in again["assets"]] == ["false"]
+    assert [e["action"] for e in again["plan"]] == ["UNCHANGED"]
+    assert again["contexts_modified"] == "0"
+
+    undefined = ci.apply_parameters(
+        process_group_id=pg.id,
+        assets=assets + [{"parameter": "Driver", "file_path": str(driver), "name": "local.jar"}],
+    )
+    assert "Asset parameter 'Driver' is not defined" in undefined["errors"]
+    assert undefined["assets"] == []
+    assert undefined["parameters_updated"] == "0"
+    assert "local.jar" not in [a["name"] for a in nipyapi.parameters.list_assets(own.id)]
+    assert conftest.live_parameter(own.id, "Driver") is None
+
+    with pytest.raises(ValueError, match="both a value and an asset"):
+        ci.apply_parameters(process_group_id=pg.id, assets=assets, parameters={"Owned": "a"})
+    with pytest.raises(ValueError, match="exactly one of"):
+        ci.apply_parameters(process_group_id=pg.id, assets=[{"parameter": "Owned"}])
+
+
+def test_apply_parameters_dry_run_writes_nothing(fix_inherited_chain, fix_context, tmp_path):
+    """A dry run reports inheritance, assets and the plan without writing any of them."""
+    parent, child = fix_inherited_chain
+    extra = fix_context.generate(name=conftest.test_parameter_context_name + "_extra")
+    driver = tmp_path / "dry-driver.jar"
+    driver.write_bytes(b"driver")
+    with patch.dict(os.environ, {"NIFI_DRY_RUN": "true"}):
+        result = ci.apply_parameters(
+            context_id=parent.id,
+            inherited_contexts=[extra.id],
+            parameters={"Secret": "t"},
+            overrides={"Owned": "b"},
+            assets=[{"parameter": "Local", "file_path": str(driver)}],
+        )
+    assert result["dry_run"] == "true"
+    assert result["inherited_added"] == [extra.component.name]
+    assert result["assets"][0]["uploaded"] == "true"
+    assert result["assets"][0]["asset_id"] is None
+    actions = {e["parameter"]: e["action"] for e in result["plan"]}
+    assert actions == {"Secret": "UPDATE", "Owned": "OVERRIDE", "Local": "BIND"}
+    assert result["parameters_updated"] == "0"
+    assert result["contexts_modified"] == "0"
+    live = nipyapi.parameters.get_parameter_context(parent.id, identifier_type="id")
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [child.id]
+    assert nipyapi.parameters.list_assets(parent.id) == []
+    assert conftest.live_parameter(parent.id, "Local").value == "x"
+    assert conftest.live_parameter(parent.id, "Owned") is None
+
+
+def test_parameter_plan_asset_references(fix_inherited_chain):
+    """The planner binds asset references, refuses them on sensitive parameters, and checks shape."""
+    parent, child = fix_inherited_chain
+    asset = nipyapi.parameters.upload_asset(child.id, file_bytes=b"jar", filename="plan-driver.jar")
+    plan = _parameter_plan.plan_changes(parent.id, owner_values={"Owned": asset})
+    assert [(e["action"], e["context_id"]) for e in plan["entries"]] == [("BIND", child.id)]
+    _parameter_plan.apply_changes(plan)
+    bound = conftest.live_parameter(child.id, "Owned")
+    assert bound.referenced_assets[0].id == asset["id"]
+
+    # NiFi's own reference type is accepted as well as the upload_asset dict
+    again = _parameter_plan.plan_changes(parent.id, owner_values={"Owned": bound.referenced_assets[0]})
+    assert [e["action"] for e in again["entries"]] == ["UNCHANGED"]
+    assert not again["changes"]
+
+    replace = _parameter_plan.plan_changes(parent.id, owner_values={"Owned": "a"})
+    assert [e["action"] for e in replace["entries"]] == ["UPDATE"]
+    assert "replaces the reference" in replace["warnings"][0]
+
+    overridden = _parameter_plan.plan_changes(parent.id, target_values={"Owned": asset})
+    assert [(e["action"], e["context_id"]) for e in overridden["entries"]] == [
+        ("OVERRIDE", parent.id)
+    ]
+    # NiFi refuses an asset on a sensitive parameter, so the plan errors first
+    for kwarg in ("owner_values", "target_values"):
+        refused = _parameter_plan.plan_changes(parent.id, **{kwarg: {"Secret": asset}})
+        assert "cannot reference assets" in refused["errors"][0]
+        assert not refused["changes"]
+    with pytest.raises(ValueError, match="Parameter plan has errors"):
+        _parameter_plan.apply_changes(refused)
+    # One asset per parameter, and a reference needs both id and name
+    with pytest.raises(ValueError, match="not a list"):
+        _parameter_plan.plan_changes(parent.id, owner_values={"Owned": [asset]})
+    with pytest.raises(ValueError, match="needs 'id' and 'name'"):
+        _parameter_plan.plan_changes(parent.id, owner_values={"Owned": {"id": "x"}})
 
 
 def test_upload_asset_custom_filename(fix_context, tmp_path):

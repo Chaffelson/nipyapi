@@ -6,6 +6,8 @@ from typing import Any, Dict, Optional, Union
 
 import nipyapi
 
+from ._parameter_plan import apply_changes, plan_changes
+
 log = logging.getLogger(__name__)
 
 
@@ -127,14 +129,12 @@ def configure_inherited_params(
         owner_values = {k: v for k, v in parameters.items() if k in known}
         target_values = {k: v for k, v in parameters.items() if k not in known}
 
-    plan = nipyapi.parameters.plan_parameter_changes(
-        ctx_id, owner_values=owner_values, target_values=target_values
-    )
+    plan = plan_changes(ctx_id, owner_values=owner_values, target_values=target_values)
     changed = [e for e in plan["entries"] if e["action"] != "UNCHANGED"]
 
     modified = []
     if not dry_run and not plan["errors"]:
-        modified = nipyapi.parameters.apply_parameter_changes(plan)
+        modified = apply_changes(plan)
 
     written = not dry_run and not plan["errors"]
     result = {

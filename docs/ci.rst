@@ -320,6 +320,69 @@ Parameter                      Description                                      
   inherited parameter contexts (common with connectors that separate source, destination, and
   flow-specific parameters)
 
+apply_parameters
+----------------
+
+Bring a parameter context and its inheritance to a declared state in one step: inherit
+contexts, upload and bind assets, and write values where each belongs.
+
+The target is the context given by ``--context_id``, or the one bound to
+``--process_group_id``. In order, it:
+
+1. Appends ``--inherited_contexts`` (names or IDs) after the contexts the target already
+   inherits; no update is sent when all are already inherited.
+2. Uploads each asset to the context that defines its parameter, reusing an asset with the same
+   name and content, as ``upload_asset`` does. An asset for a parameter that neither the target
+   nor its inherited contexts define is a plan error, and no asset is uploaded.
+3. Plans the writes: ``--parameters`` are written where each parameter is defined, which may be
+   an inherited context shared with other flows; ``--overrides`` are written in the target,
+   overriding any inherited definition; asset parameters are bound to their asset.
+4. Writes the plan, one update per context.
+
+Inherited contexts and assets are written before the plan is checked. If the plan has errors,
+such as a parameter no context defines, no parameter values are written and ``errors`` is
+returned. Values already set are not rewritten; sensitive values cannot be read back, so they
+are always written. With ``--dry_run`` nothing is written: asset files are still read or
+downloaded to compare their content, and the plan is made against the current inheritance.
+
+.. code-block:: console
+
+    nipyapi ci apply_parameters \
+        --process_group_id PG_ID \
+        --inherited_contexts '["Shared Source"]' \
+        --parameters '{"Source Username": "myuser"}' \
+        --overrides '{"Batch Size": "500"}' \
+        --assets '[{"parameter": "JDBC Driver", "url": "https://example.com/driver.jar"}]' \
+        --dry_run
+
+**Parameters:**
+
+=============================  ====================================================  ================================
+Parameter                      Description                                           Environment Variable
+=============================  ====================================================  ================================
+``--process_group_id``         Process group whose context is the target             ``NIFI_PROCESS_GROUP_ID``
+``--context_id``               Parameter context ID (alternative to the group)       ``NIFI_PARAMETER_CONTEXT_ID``
+``--parameters``               JSON object: values written where defined             ``NIFI_PARAMETERS``
+``--overrides``                JSON object: values written in the target             ``NIFI_PARAMETER_OVERRIDES``
+``--assets``                   JSON list: ``parameter``, ``file_path`` or ``url``,   ``NIFI_PARAMETER_ASSETS``
+                               optional ``name``
+``--inherited_contexts``       JSON list of context names or IDs to inherit          ``NIFI_INHERITED_CONTEXTS``
+``--dry_run``                  Report without writing (default: false)               ``NIFI_DRY_RUN``
+=============================  ====================================================  ================================
+
+**Returns:**
+
+- ``dry_run``, ``context_id``, ``context_name``: the run and its target context
+- ``inherited_added``: names of the contexts appended
+- ``assets``: one entry per asset with ``parameter``, ``name``, ``uploaded``, ``asset_id`` and
+  ``context``
+- ``plan``: one entry per parameter with ``action`` (``UNCHANGED``, ``UPDATE``, ``BIND``,
+  ``CREATE`` or ``OVERRIDE``), ``parameter``, ``context_id``, ``context_name``, ``inherited``,
+  ``overrides`` and ``detail``. Values are never returned.
+- ``parameters_updated``, ``parameters_unchanged``, ``contexts_modified``: counts (0 written if
+  dry run or on errors)
+- ``warnings``, ``errors``: present when there are any
+
 change_flow_version
 -------------------
 
