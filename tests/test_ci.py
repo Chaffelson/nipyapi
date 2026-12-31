@@ -1,5 +1,6 @@
 """Tests for `nipyapi.ci` module."""
 
+import hashlib
 import os
 from urllib.parse import urlparse
 
@@ -1431,6 +1432,23 @@ def test_upload_asset_binds_in_owner_and_skips_repeat(fix_pg, fix_context, tmp_p
     assert again["asset_id"] == first["asset_id"]
     assert again["uploaded"] == "false"
     assert again["parameter_updated"] == "false"
+
+
+def test_upload_asset_replaces_changed_content_under_same_name(fix_context, tmp_path):
+    """New content under an existing asset name is uploaded; NiFi keeps the asset ID."""
+    ctx = fix_context.generate()
+    driver = tmp_path / "driver.jar"
+    driver.write_bytes(b"driver v1")
+    first = ci.upload_asset(context_id=ctx.id, file_path=str(driver))
+    driver.write_bytes(b"driver v2")
+
+    again = ci.upload_asset(context_id=ctx.id, file_path=str(driver))
+
+    assert again["uploaded"] == "true"
+    assert again["asset_id"] == first["asset_id"]
+    assert again["asset_digest"] == hashlib.sha256(b"driver v2").hexdigest()
+    assert [a["digest"] for a in nipyapi.parameters.list_assets(ctx.id)] == [again["asset_digest"]]
+    nipyapi.parameters.delete_asset(ctx.id, again["asset_id"])
 
 
 def test_upload_asset_reuploads_same_name_asset_missing_content(fix_context, tmp_path):

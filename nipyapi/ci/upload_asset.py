@@ -1,5 +1,6 @@
 """Upload an asset to a parameter context."""
 
+import hashlib
 import logging
 import os
 import urllib.parse
@@ -28,9 +29,12 @@ def upload_asset(
     This function uploads a file (from local path or URL) as an asset to a
     parameter context, and can optionally update a parameter to reference it.
 
-    If the context already holds an asset with the same name and its content,
-    the upload is skipped and the existing asset is used; changed content under
-    the same name is not re-uploaded. URL downloads must use http or https and
+    If the context already holds an asset with the same name and the same
+    content (its SHA-256 digest matches the file's), the upload is skipped and
+    the existing asset is used. Otherwise the file is uploaded; under a name
+    already in the context, NiFi replaces that asset's content and keeps its ID,
+    so parameters bound to it stay bound, and NiFi restarts the components that
+    reference it. URL downloads must use http or https and
     are bounded by ``nipyapi.config.long_max_wait`` and
     ``nipyapi.config.asset_download_max_bytes``. Logs and errors name the file,
     not the URL, which can carry credentials.
@@ -127,47 +131,52 @@ def upload_asset(
         else:
             filename = os.path.basename(file_path)
 
+    if url:
+        # Asset URLs can carry credentials or tokens, so logs and errors name the file only
+        if urllib.parse.urlparse(url).scheme.lower() not in ("http", "https"):
+            raise ValueError("Asset URL must use http or https")
+        log.info("Downloading '%s'", filename)
+        limit = nipyapi.config.asset_download_max_bytes
+        too_large = f"Asset download exceeds the {limit}-byte limit"
+        try:
+            with requests.get(url, stream=True, timeout=nipyapi.config.long_max_wait) as response:
+                if not response.ok:
+                    raise ValueError(
+                        f"Failed to download '{filename}': HTTP {response.status_code}"
+                    )
+                if int(response.headers.get("Content-Length") or 0) > limit:
+                    raise ValueError(too_large)
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise ValueError(too_large)
+        except requests.RequestException as e:
+            raise ValueError(f"Failed to download '{filename}': {type(e).__name__}") from None
+        file_bytes = bytes(data)
+    else:
+        log.info("Reading from file: %s", file_path)
+        with open(file_path, "rb") as f:
+            file_bytes = f.read()
+
+    # NiFi's asset digest is the SHA-256 of its content
+    digest = hashlib.sha256(file_bytes).hexdigest()
     existing = next(
         (
             a
             for a in nipyapi.parameters.list_assets(asset_context_id)
-            if a["name"] == filename and not a["missing_content"]
+            if a["name"] == filename and not a["missing_content"] and a["digest"] == digest
         ),
         None,
     )
     if existing:
-        log.info("Asset '%s' already in context %s; skipping upload", filename, asset_context_id)
+        log.info(
+            "Asset '%s' with this content already in context %s; skipping upload",
+            filename,
+            asset_context_id,
+        )
         asset = existing
     else:
-        if url:
-            # Asset URLs can carry credentials or tokens, so logs and errors name the file only
-            if urllib.parse.urlparse(url).scheme.lower() not in ("http", "https"):
-                raise ValueError("Asset URL must use http or https")
-            log.info("Downloading '%s'", filename)
-            limit = nipyapi.config.asset_download_max_bytes
-            too_large = f"Asset download exceeds the {limit}-byte limit"
-            try:
-                with requests.get(
-                    url, stream=True, timeout=nipyapi.config.long_max_wait
-                ) as response:
-                    if not response.ok:
-                        raise ValueError(
-                            f"Failed to download '{filename}': HTTP {response.status_code}"
-                        )
-                    if int(response.headers.get("Content-Length") or 0) > limit:
-                        raise ValueError(too_large)
-                    data = bytearray()
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        data.extend(chunk)
-                        if len(data) > limit:
-                            raise ValueError(too_large)
-            except requests.RequestException as e:
-                raise ValueError(f"Failed to download '{filename}': {type(e).__name__}") from None
-            file_bytes = bytes(data)
-        else:
-            log.info("Reading from file: %s", file_path)
-            with open(file_path, "rb") as f:
-                file_bytes = f.read()
         log.info(
             "Uploading asset '%s' (%d bytes) to context %s",
             filename,
