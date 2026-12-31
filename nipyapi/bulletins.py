@@ -9,7 +9,7 @@ warnings, or other notable conditions. They automatically expire after 5 minutes
 by default, but can be manually cleared using the functions in this module.
 
 Each bulletin contains:
-    - level: Severity (INFO, WARN, ERROR)
+    - level: Severity (INFO, WARNING, ERROR)
     - message: Human-readable description
     - timestamp/timestamp_iso: When the bulletin was generated
     - source_id/source_name: The component that generated it
