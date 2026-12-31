@@ -17,6 +17,26 @@ import nipyapi
 log = logging.getLogger(__name__)
 
 
+def provided_by(context_id):
+    """
+    Return the name of the parameter provider a context's parameters come from, or None.
+
+    NiFi refuses user-set parameters, including asset bindings, in a provided
+    context, so an asset bound there would be uploaded and then left unbound.
+
+    Args:
+        context_id (str): Parameter context ID.
+
+    Returns:
+        str or None: The provider's name or ID, or None if the context is not provided.
+    """
+    ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
+    config = ctx.component.parameter_provider_configuration
+    if not config or not config.component:
+        return None
+    return config.component.parameter_provider_name or config.component.parameter_provider_id
+
+
 def resolve_context(process_group_id=None, context_id=None):
     """
     Return the parameter context given directly or bound to a process group.

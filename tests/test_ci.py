@@ -1395,6 +1395,25 @@ def test_upload_asset_replaces_changed_content_under_same_name(fix_context, tmp_
     nipyapi.parameters.delete_asset(ctx.id, again["asset_id"])
 
 
+def test_asset_for_provided_parameter_is_refused_before_upload(fix_param_provider, fix_context, tmp_path):
+    """A parameter a provider supplies cannot take an asset; nothing is uploaded to its context."""
+    applied = fix_param_provider.generate_applied()
+    target = fix_context.generate(conftest.test_parameter_context_name + "_provided_target")
+    nipyapi.parameters.set_inherited_parameter_contexts(target, [applied.context], mode="append")
+    driver = tmp_path / "driver.jar"
+    driver.write_bytes(b"driver")
+
+    with pytest.raises(ValueError, match="provided by parameter provider"):
+        ci.upload_asset(context_id=target.id, file_path=str(driver), param_name="HOME")
+    result = ci.apply_parameters(
+        context_id=target.id, assets=[{"parameter": "HOME", "file_path": str(driver)}]
+    )
+
+    assert "provided by parameter provider" in result["errors"]
+    assert result["assets"] == []
+    assert nipyapi.parameters.list_assets(applied.context.id) == []
+
+
 def test_upload_asset_reuploads_same_name_asset_missing_content(fix_context, tmp_path):
     """A same-named asset whose content NiFi reports missing is uploaded again, not reused."""
     ctx = fix_context.generate()

@@ -333,7 +333,8 @@ The target is the context given by ``--context_id``, or the one bound to
    inherits; no update is sent when all are already inherited.
 2. Uploads each asset to the context that defines its parameter, reusing an asset with the same
    name and content, as ``upload_asset`` does. An asset for a parameter that neither the target
-   nor its inherited contexts define is a plan error, and no asset is uploaded.
+   nor its inherited contexts define is a plan error, and no asset is uploaded. So is an asset for a
+   parameter that a parameter provider supplies, which NiFi does not let users set.
 3. Plans the writes: ``--parameters`` are written where each parameter is defined, which may be
    an inherited context shared with other flows; ``--overrides`` are written in the target,
    overriding any inherited definition; asset parameters are bound to their asset.

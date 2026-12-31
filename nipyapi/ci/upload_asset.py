@@ -6,7 +6,14 @@ from typing import Optional
 
 import nipyapi
 
-from ._parameter_plan import apply_changes, ensure_asset, plan_changes, read_asset, resolve_context
+from ._parameter_plan import (
+    apply_changes,
+    ensure_asset,
+    plan_changes,
+    provided_by,
+    read_asset,
+    resolve_context,
+)
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +47,8 @@ def upload_asset(
     that defines the parameter, which may be an inherited one. The binding keeps
     the parameter's sensitivity and description, and is skipped when the
     parameter already references the asset. A parameter not defined in any
-    context is created in the given context.
+    context is created in the given context. A parameter that a parameter
+    provider supplies raises ValueError before anything is uploaded.
 
     Args:
         process_group_id: Process group to find parameter context from.
@@ -109,6 +117,12 @@ def upload_asset(
         owner = nipyapi.parameters.get_parameter_ownership_map(ctx.id).get(param_name)
         if owner:
             asset_context_id, asset_context_name = owner["context_id"], owner["context_name"]
+            provider = provided_by(asset_context_id)
+            if provider:
+                raise ValueError(
+                    f"Parameter '{param_name}' is provided by parameter provider '{provider}' "
+                    f"in context {asset_context_name}; it cannot be bound to an asset"
+                )
     log.info("Using parameter context: %s (%s)", asset_context_name, asset_context_id)
 
     filename, file_bytes = read_asset(file_path, url, filename)

@@ -7,7 +7,14 @@ from typing import Any, Dict, List, Optional, Union
 import nipyapi
 from nipyapi.nifi import ParameterContextEntity
 
-from ._parameter_plan import apply_changes, ensure_asset, plan_changes, read_asset, resolve_context
+from ._parameter_plan import (
+    apply_changes,
+    ensure_asset,
+    plan_changes,
+    provided_by,
+    read_asset,
+    resolve_context,
+)
 
 log = logging.getLogger(__name__)
 
@@ -56,7 +63,8 @@ def apply_parameters(
     2. Uploads each asset to the context that defines its parameter, reusing
        an asset with the same name and content, as ``upload_asset`` does. An
        asset for a parameter that neither the target nor its inherited
-       contexts define is a plan error, and no asset is uploaded.
+       contexts define is a plan error, and no asset is uploaded. So is an asset for a parameter
+       that a parameter provider supplies, which NiFi does not let users set.
     3. Plans the writes: parameters are written in the context that defines
        each one, which may be an inherited context shared with other flows;
        overrides are written in the target, overriding any inherited
@@ -174,6 +182,13 @@ def apply_parameters(
         for param, *_ in specs
         if param not in ownership
     ]
+    for param in {p for p, *_ in specs if p in ownership}:
+        provider = provided_by(ownership[param]["context_id"])
+        if provider:
+            undefined.append(
+                f"Asset parameter '{param}' is provided by parameter provider '{provider}' "
+                f"in context {ownership[param]['context_name']}; it cannot be bound to an asset"
+            )
     asset_results = []
     for param, file_path, url, name in [] if undefined else specs:
         owner = ownership[param]
