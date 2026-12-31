@@ -1533,10 +1533,6 @@ def get_parameter_ownership_map(context_id):
     """
 
     hierarchy = get_parameter_context_hierarchy(context_id)
-    return _ownership_from_hierarchy(hierarchy)
-
-
-def _ownership_from_hierarchy(hierarchy):
     ownership_map = {}
 
     def _traverse(h):
@@ -1643,11 +1639,12 @@ def plan_parameter_changes(context_id, owner_values=None, target_values=None):
         >>> if not plan["errors"]:
         ...     apply_parameter_changes(plan)
     """
-    hierarchy = get_parameter_context_hierarchy(context_id)
-    ownership = _ownership_from_hierarchy(hierarchy)
+    ctx = get_parameter_context(context_id, identifier_type="id")
+    context = (ctx.id, ctx.component.name)
+    ownership = get_parameter_ownership_map(context_id)
     plan = {
-        "context_id": hierarchy["id"],
-        "context_name": hierarchy["name"],
+        "context_id": context[0],
+        "context_name": context[1],
         "changes": {},
         "entries": [],
         "warnings": [],
@@ -1667,7 +1664,7 @@ def plan_parameter_changes(context_id, owner_values=None, target_values=None):
                 f"later changes to '{name}' in '{overridden}' will not apply to '{where}'"
             )
         verb = "bound to an asset" if action == "BIND" else "updated"
-        if where != hierarchy["name"]:
+        if where != context[1]:
             return (
                 f"'{name}' {verb} in inherited context '{where}'; "
                 f"affects every context inheriting '{where}'"
@@ -1688,7 +1685,7 @@ def plan_parameter_changes(context_id, owner_values=None, target_values=None):
                 "context_id": target_id,
                 "sensitive": bool(owner and owner["sensitive"]),
                 "action": action,
-                "inherited": target_id != hierarchy["id"],
+                "inherited": target_id != context[0],
                 "overrides": owner["context_name"] if action == "OVERRIDE" else None,
                 "detail": _detail(name, action, target_name, owner),
             }
@@ -1738,7 +1735,7 @@ def plan_parameter_changes(context_id, owner_values=None, target_values=None):
     for name, entry in (target_values or {}).items():
         owner = ownership.get(name)
         new_action = "OVERRIDE" if owner else "CREATE"
-        _plan(name, entry, owner, (hierarchy["id"], hierarchy["name"]), new_action)
+        _plan(name, entry, owner, context, new_action)
 
     return plan
 
