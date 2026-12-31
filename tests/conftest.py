@@ -227,11 +227,12 @@ def remove_test_funnels():
     ]
 
 
-def remove_test_parameter_contexts():
+def remove_test_parameter_contexts(name_contains=test_basename):
     """Delete test parameter contexts, handling inheritance order.
 
     Contexts that inherit from others must be deleted first (parents before children
     in inheritance terms). This function iterates until all test contexts are deleted.
+    name_contains narrows it to contexts whose name contains that text.
     """
     if SKIP_TEARDOWN:
         return None
@@ -241,7 +242,7 @@ def remove_test_parameter_contexts():
     for attempt in range(max_attempts):
         contexts = [
             ctx for ctx in nipyapi.parameters.list_all_parameter_contexts()
-            if test_basename in ctx.component.name
+            if name_contains in ctx.component.name
         ]
         if not contexts:
             return None
@@ -786,17 +787,6 @@ def fixture_bulletin_controller_service(fix_pg):
     return {'pg': pg, 'cs': cs}
 
 
-def remove_test_param_inheritance_contexts():
-    """Delete contexts deployed by the param inheritance flow, in passes for inheritance order."""
-    for _ in range(3):
-        for ctx in nipyapi.parameters.list_all_parameter_contexts():
-            if 'nipyapi_test_param' in ctx.component.name:
-                try:
-                    nipyapi.parameters.delete_parameter_context(ctx)
-                except Exception:
-                    pass  # May fail due to inheritance order, retry next pass
-
-
 def active_profile_as_dict():
     """The active test profile's own keys, as a caller would pass them."""
     profiles = nipyapi.profiles.load_profiles_from_file(ACTIVE_PROFILES_PATH)
@@ -1278,6 +1268,27 @@ def fixture_deployed_git_flow_shared(request):
         flow_id='nipyapi_test_cicd_demo',
         latest_version=latest_version
     )
+
+
+test_param_inheritance_flow = 'nipyapi_test_param_inheritance'
+
+
+def remove_param_inheritance_flow():
+    """Delete deployed param inheritance groups, then the contexts they created."""
+    if SKIP_TEARDOWN:
+        return None
+    for pg in nipyapi.nifi.ProcessGroupsApi().get_process_groups('root').process_groups:
+        if pg.status.name == test_param_inheritance_flow:
+            nipyapi.canvas.delete_process_group(pg, force=True)
+    return remove_test_parameter_contexts('nipyapi_test_param_')
+
+
+@pytest.fixture(name='fix_param_inheritance_flow')
+def fixture_param_inheritance_flow(fix_deployed_git_flow_shared):
+    """The shared Git client, with no param inheritance flow deployed before or after the test."""
+    remove_param_inheritance_flow()
+    yield fix_deployed_git_flow_shared.client
+    remove_param_inheritance_flow()
 
 
 @pytest.fixture(name='fix_deployed_git_flow', scope='function')

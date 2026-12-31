@@ -947,9 +947,9 @@ def test_get_local_modifications_with_changes(fix_deployed_git_flow):
 # They test the parameter_context_handling option for Git-based registries.
 
 
-def test_deploy_git_flow_parameter_context_keep_existing(fix_deployed_git_flow_shared):
+def test_deploy_git_flow_parameter_context_keep_existing(fix_param_inheritance_flow):
     """Test deploying flow with KEEP_EXISTING reuses existing parameter contexts."""
-    client = fix_deployed_git_flow_shared.client
+    client = fix_param_inheritance_flow
     root_id = canvas.get_root_pg_id()
 
     # First deployment - creates the parameter contexts
@@ -991,14 +991,10 @@ def test_deploy_git_flow_parameter_context_keep_existing(fix_deployed_git_flow_s
     # Verify context names are unchanged (no numbered suffix)
     assert ctx2.component.name == 'nipyapi_test_param_parent'
 
-    # Cleanup: delete pg2 and contexts
-    canvas.delete_process_group(pg2, force=True)
-    conftest.remove_test_param_inheritance_contexts()
 
-
-def test_deploy_git_flow_parameter_context_replace(fix_deployed_git_flow_shared):
+def test_deploy_git_flow_parameter_context_replace(fix_param_inheritance_flow):
     """Test deploying flow with REPLACE creates new numbered parameter contexts."""
-    client = fix_deployed_git_flow_shared.client
+    client = fix_param_inheritance_flow
     root_id = canvas.get_root_pg_id()
 
     # First deployment - creates the parameter contexts
@@ -1039,15 +1035,10 @@ def test_deploy_git_flow_parameter_context_replace(fix_deployed_git_flow_shared)
     assert parent_ctx_name_2 != parent_ctx_name_1, "REPLACE should create numbered context"
     assert 'nipyapi_test_param_parent' in parent_ctx_name_2
 
-    # Cleanup: delete both PGs and contexts
-    canvas.delete_process_group(pg1, force=True)
-    canvas.delete_process_group(pg2, force=True)
-    conftest.remove_test_param_inheritance_contexts()
 
-
-def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_git_flow_shared):
+def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_param_inheritance_flow):
     """Test that parameter context inheritance is preserved on deploy."""
-    client = fix_deployed_git_flow_shared.client
+    client = fix_param_inheritance_flow
     root_id = canvas.get_root_pg_id()
 
     # Deploy the flow
@@ -1086,10 +1077,6 @@ def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_gi
                      for p in full_parent_ctx.component.parameters}
     assert 'parent_param' in parent_params
     assert parent_params['parent_param'] == 'parent_value'
-
-    # Cleanup: delete PG and contexts
-    canvas.delete_process_group(pg, force=True)
-    conftest.remove_test_param_inheritance_contexts()
 
 
 def test_deploy_git_registry_flow_with_name(fix_deployed_git_flow_shared):

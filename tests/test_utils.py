@@ -145,7 +145,7 @@ def test_filter_obj(fix_pg):
 
 
 def test_filter_obj_exact_name_is_case_sensitive():
-    """An exact (non-greedy) name lookup matches only the same case; callers rely on this."""
+    """An exact (non-greedy) name lookup matches the same name and case only."""
     services = [
         nifi.ControllerServiceEntity(id=f"id-{n}", component=nifi.ControllerServiceDTO(name=n))
         for n in ("CSV Reader", "csv reader", "CSV Reader Extra")
