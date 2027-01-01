@@ -2,6 +2,8 @@
 
 from tests import conftest
 import uuid
+from unittest.mock import patch
+
 import pytest
 from nipyapi import parameters
 from nipyapi.nifi import ParameterContextEntity
@@ -69,6 +71,205 @@ def test_update_parameter_provider(fix_param_provider):
     assert cleared.component.properties['include-environment-variables'] is None
     with pytest.raises(ValueError, match='property'):
         parameters.update_parameter_provider(provider, {'not-a-property': 'unused'})
+
+
+def test_create_parameter_provider(fix_param_provider):
+    """Create sends the given properties."""
+    r = parameters.create_parameter_provider(
+        conftest.test_param_provider_name + '_create',
+        conftest.test_param_provider_type,
+        {'parameter-group-name': 'created'},
+    )
+    assert r.component.properties['parameter-group-name'] == 'created'
+
+
+def test_create_parameter_provider_bundle_dict(fix_param_provider):
+    """The bundle may be given in the dict form of a BundleDTO."""
+    provider_type = conftest.test_param_provider_type
+    bundle = parameters.get_parameter_provider_type(provider_type, greedy=False).bundle
+    r = parameters.create_parameter_provider(
+        conftest.test_param_provider_name + '_create', provider_type, bundle=bundle.to_dict())
+    assert r.component.bundle.version == bundle.version
+
+
+def test_create_parameter_provider_rejected(fix_param_provider):
+    """A NiFi rejection reaches the caller as ValueError."""
+    provider_type = conftest.test_param_provider_type
+    bundle = parameters.get_parameter_provider_type(provider_type, greedy=False).bundle
+    with pytest.raises(ValueError):
+        parameters.create_parameter_provider(
+            conftest.test_param_provider_name + '_unknown', provider_type,
+            bundle=dict(bundle.to_dict(), version='9.9.9'))
+
+
+def test_ensure_parameter_context(fix_context):
+    """A missing context is created; an existing one is returned by exact name."""
+    name = conftest.test_parameter_context_name + '_ensure'
+    longer = fix_context.generate(name + '_old')
+    created = parameters.ensure_parameter_context(name, description='made here')
+    assert created.id != longer.id
+    assert created.component.description == 'made here'
+    again = parameters.ensure_parameter_context(name, description='ignored')
+    assert again.id == created.id
+    assert again.component.description == 'made here'
+
+
+def test_ensure_parameter_provider_creates(fix_param_provider):
+    """A missing provider is created with the requested properties."""
+    name = conftest.test_param_provider_name + '_ensure'
+    r = parameters.ensure_parameter_provider(
+        name, conftest.test_param_provider_type, {'parameter-group-name': 'a'})
+    assert r.component.name == name
+    assert r.component.properties['parameter-group-name'] == 'a'
+
+
+def test_ensure_parameter_provider_exact_name(fix_param_provider):
+    """A provider whose name only starts with the requested name is not matched."""
+    longer = fix_param_provider.generate('_ensure_old')
+    r = parameters.ensure_parameter_provider(
+        conftest.test_param_provider_name + '_ensure', conftest.test_param_provider_type)
+    assert r.id != longer.id
+
+
+def test_ensure_parameter_provider_rejects_unknown_property(fix_param_provider):
+    """An unknown property name raises on the first run, not only on a later write."""
+    with pytest.raises(ValueError):
+        parameters.ensure_parameter_provider(
+            conftest.test_param_provider_name + '_ensure',
+            conftest.test_param_provider_type,
+            {'no-such-property': 'x'},
+        )
+
+
+def test_ensure_parameter_provider_allow_dynamic(fix_param_provider):
+    """An unknown property name raises unless allow_dynamic is set."""
+    name = conftest.test_param_provider_name + '_ensure'
+    with pytest.raises(ValueError):
+        parameters.ensure_parameter_provider(
+            name, conftest.test_param_provider_type, {'no-such-property': 'x'})
+    r = parameters.ensure_parameter_provider(
+        name, conftest.test_param_provider_type, {'no-such-property': 'x'}, allow_dynamic=True)
+    assert r.component.properties['no-such-property'] == 'x'
+
+
+def test_ensure_parameter_provider_writes_only_on_change(fix_param_provider):
+    """An unchanged rerun makes no write."""
+    existing = fix_param_provider.generate('_ensure')
+    rerun = parameters.ensure_parameter_provider(
+        existing.component.name, conftest.test_param_provider_type,
+        {'include-environment-variables': 'HOME'})
+    assert rerun.revision.version == existing.revision.version
+
+
+def test_ensure_parameter_provider_writes_change(fix_param_provider):
+    """A differing value is written to the existing provider."""
+    existing = fix_param_provider.generate('_ensure')
+    changed = parameters.ensure_parameter_provider(
+        existing.component.name, conftest.test_param_provider_type,
+        {'include-environment-variables': 'PATH'})
+    assert changed.id == existing.id
+    assert changed.component.properties['include-environment-variables'] == 'PATH'
+
+
+def test_ensure_parameter_provider_type_mismatch(fix_param_provider):
+    """An existing provider of another type raises and is not changed."""
+    existing = fix_param_provider.generate('_ensure')
+    with pytest.raises(ValueError, match='has type'):
+        parameters.ensure_parameter_provider(
+            existing.component.name, 'org.apache.nifi.parameter.OnePasswordParameterProvider')
+    live = parameters.get_parameter_provider(existing.id, 'id')
+    assert live.revision.version == existing.revision.version
+
+
+def test_ensure_parameter_provider_duplicate_name(fix_param_provider):
+    """Several providers with the exact name raise rather than picking one."""
+    first = fix_param_provider.generate('_ensure')
+    fix_param_provider.generate('_ensure')
+    with pytest.raises(ValueError, match='Found 2 parameter providers named'):
+        parameters.ensure_parameter_provider(
+            first.component.name, conftest.test_param_provider_type)
+
+
+def test_delete_parameter_provider_with_contexts(fix_param_provider):
+    """delete_contexts=True removes the provider's contexts, then the provider."""
+    provider, context = fix_param_provider.generate_applied('_delete')
+    deleted = parameters.delete_parameter_provider(provider.component.name, delete_contexts=True)
+    assert deleted.id == provider.id
+    assert parameters.get_parameter_provider(provider.id, 'id') is None
+    assert parameters.get_parameter_context(context.id, 'id') is None
+
+
+def test_delete_parameter_provider_refuses_inherited_context(fix_param_provider):
+    """A provided context inherited by another context blocks the delete; nothing is deleted."""
+    provider, context = fix_param_provider.generate_applied('_inherited')
+    inheritor = parameters.create_parameter_context(
+        conftest.test_parameter_context_name + '_inheritor', inherited_contexts=[context])
+    with pytest.raises(ValueError, match=inheritor.component.name):
+        parameters.delete_parameter_provider(provider, delete_contexts=True)
+    assert parameters.get_parameter_context(context.id, 'id') is not None
+    assert parameters.get_parameter_provider(provider.id, 'id') is not None
+
+
+def test_delete_parameter_provider_detach_inheritors(fix_param_provider):
+    """detach_inheritors removes the provided context from inheritors, then deletes; the inheritor stays."""
+    provider, context = fix_param_provider.generate_applied('_detach')
+    inheritor = parameters.create_parameter_context(
+        conftest.test_parameter_context_name + '_detached', inherited_contexts=[context])
+    parameters.delete_parameter_provider(provider, delete_contexts=True, detach_inheritors=True)
+    assert parameters.get_parameter_provider(provider.id, 'id') is None
+    assert parameters.get_parameter_context(context.id, 'id') is None
+    live = parameters.get_parameter_context(inheritor.id, 'id')
+    assert live is not None
+    assert not live.component.inherited_parameter_contexts
+
+
+def test_delete_parameter_provider_refuses_bound_context(fix_param_provider, fix_pg):
+    """A provided context bound to a process group blocks the delete; nothing is deleted."""
+    provider, context = fix_param_provider.generate_applied('_bound')
+    pg = fix_pg.generate()
+    parameters.assign_context_to_process_group(pg, context.id)
+    with pytest.raises(ValueError, match=pg.component.name):
+        parameters.delete_parameter_provider(provider, delete_contexts=True)
+    assert parameters.get_parameter_context(context.id, 'id') is not None
+    assert parameters.get_parameter_provider(provider.id, 'id') is not None
+
+
+def test_verify_parameter_provider(fix_param_provider):
+    """Returns NiFi's verification step results for the provider."""
+    provider = fix_param_provider.generate('_verify')
+    results = parameters.verify_parameter_provider(provider.component.name)
+    assert results
+    assert all(isinstance(r, conftest.nipyapi.nifi.ConfigVerificationResultDTO) for r in results)
+
+
+def test_verify_parameter_provider_sends_only_overrides(fix_param_provider, monkeypatch):
+    """Only the overrides are sent, never the live properties.
+
+    NiFi overlays the request properties on the live configuration, and resending
+    the live ones would submit '********' for any sensitive value. NiFi does not
+    echo the request, so a spy records it and calls the real method.
+    """
+    provider = fix_param_provider.generate('_verify_sent')
+    nifi = conftest.nipyapi.nifi
+    sent = []
+    real = nifi.ParameterProvidersApi.submit_config_verification_request1
+
+    def spy(self, **kwargs):
+        sent.append(dict(kwargs['body'].request.properties))
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(nifi.ParameterProvidersApi, 'submit_config_verification_request1', spy)
+    overrides = {'include-environment-variables': 'PATH'}
+    parameters.verify_parameter_provider(provider, overrides)
+    assert sent == [overrides]
+
+
+def test_delete_parameter_provider_exact_name(fix_param_provider):
+    """A partial name does not match, so nothing is deleted."""
+    provider = fix_param_provider.generate('_prov_old')
+    with pytest.raises(ValueError):
+        parameters.delete_parameter_provider(conftest.test_param_provider_name + '_prov')
+    assert parameters.get_parameter_provider(provider.id, 'id') is not None
 
 
 def test_fetch_parameter_provider(fix_param_provider):
@@ -149,6 +350,43 @@ def test_set_inherited_parameter_contexts(fix_context, fix_inherited_context_hie
     assert [(item.parameter.name, item.parameter.value) for item in live.component.parameters] == [
         (hierarchy.parent_param_name, 'parent_value'),
     ]
+
+
+def test_set_inherited_parameter_contexts_append(fix_inheritance_targets):
+    """Append adds missing contexts at the end and leaves present ones in place."""
+    t = fix_inheritance_targets
+    parameters.set_inherited_parameter_contexts(t.target, [t.third, t.first], mode='append')
+    live = parameters.get_parameter_context(t.target.id, 'id')
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [
+        t.first.id, t.second.id, t.third.id]
+
+
+def test_set_inherited_parameter_contexts_skip_unchanged(fix_inheritance_targets, monkeypatch):
+    """skip_unchanged submits nothing when the inheritance would not change; the default still submits."""
+    t = fix_inheritance_targets
+    submits = []
+    real_submit = parameters._submit_parameter_context_update
+
+    def spy(*args, **kwargs):
+        submits.append(args[0].id)
+        return real_submit(*args, **kwargs)
+
+    monkeypatch.setattr(parameters, "_submit_parameter_context_update", spy)
+    assert parameters.set_inherited_parameter_contexts(
+        t.target, [t.first], mode='append', skip_unchanged=True) is None
+    assert submits == []
+    parameters.set_inherited_parameter_contexts(t.target, [t.third], mode='append', skip_unchanged=True)
+    assert submits == [t.target.id]
+    parameters.set_inherited_parameter_contexts(t.target, [t.first], mode='append')
+    assert submits == [t.target.id, t.target.id]
+
+
+def test_set_inherited_parameter_contexts_remove(fix_inheritance_targets):
+    """Remove keeps the rest in order and skips listed contexts that are not inherited."""
+    t = fix_inheritance_targets
+    parameters.set_inherited_parameter_contexts(t.target, [t.first, t.third], mode='remove')
+    live = parameters.get_parameter_context(t.target.id, 'id')
+    assert [c.id for c in live.component.inherited_parameter_contexts] == [t.second.id]
 
 
 def test_inheritance_uses_live_context(fix_inherited_context_hierarchy, fix_context):
@@ -395,7 +633,7 @@ def test_parameter_helper_argument_validation(fix_param_provider, fix_context):
     context = fix_context.generate()
     parameters.upsert_parameter_to_context(context, parameters.prepare_parameter('KEY', 'v', sensitive=True))
     with pytest.raises(ValueError, match='mode'):
-        parameters.set_inherited_parameter_contexts(context, [], mode='append')
+        parameters.set_inherited_parameter_contexts(context, [], mode='insert')
     with pytest.raises(TypeError, match='inherited'):
         parameters.set_inherited_parameter_contexts(context, context.id)
     with pytest.raises(ValueError, match='inherit itself'):
@@ -853,6 +1091,32 @@ def test_upload_asset_from_bytes(fix_context):
 
     # Clean up - delete the asset
     parameters.delete_asset(context_id=c1.id, asset_id=result["id"])
+
+
+def test_ensure_asset(fix_context):
+    """Same name and content is reused; new content replaces under the same ID."""
+    c1 = fix_context.generate()
+
+    first = parameters.ensure_asset(c1.id, "drv.jar", b"one")
+    assert first["uploaded"] is True
+    again = parameters.ensure_asset(c1.id, "drv.jar", b"one")
+    assert again == {**first, "uploaded": False}
+    changed = parameters.ensure_asset(c1.id, "drv.jar", b"two")
+    assert changed["uploaded"] is True
+    assert changed["id"] == first["id"]
+    assert changed["digest"] != first["digest"]
+    assert [a["name"] for a in parameters.list_assets(c1.id)] == ["drv.jar"]
+
+
+def test_ownership_map_reports_provided(fix_context):
+    """User-set parameters are reported as not provided."""
+    c1 = fix_context.generate()
+    param = parameters.prepare_parameter("Plain", "v")
+    parameters.upsert_parameter_to_context(c1, param)
+
+    hierarchy = parameters.get_parameter_context_hierarchy(c1.id)
+    assert [p["provided"] for p in hierarchy["parameters"]] == [False]
+    assert parameters.get_parameter_ownership_map(c1.id)["Plain"]["provided"] is False
 
 
 def test_list_assets(fix_context):
@@ -1371,6 +1635,29 @@ def test_get_parameter_ownership_map_with_inheritance(fix_context):
         assert ownership["ChildOwned"]["context_id"] == child_ctx.id
         assert ownership["ChildOwned"]["context_name"] == child_ctx.component.name
 
+    finally:
+        parameters.delete_parameter_context(parent_ctx)
+
+
+def test_get_parameter_ownership_map_prefers_nearest_definition(fix_context):
+    """A name defined in a context and in an inherited one is owned by the context."""
+    name = "SharedName"
+    child_ctx = fix_context.generate(name=conftest.test_parameter_context_name + "_near_child")
+    parameters.upsert_parameter_to_context(
+        child_ctx, parameters.prepare_parameter(name=name, value="inherited")
+    )
+    parent_ctx = parameters.create_parameter_context(
+        name=conftest.test_parameter_context_name + "_near_parent",
+        inherited_contexts=[child_ctx],
+    )
+    parameters.upsert_parameter_to_context(
+        parent_ctx, parameters.prepare_parameter(name=name, value="own")
+    )
+
+    try:
+        ownership = parameters.get_parameter_ownership_map(parent_ctx.id)
+        assert ownership[name]["context_id"] == parent_ctx.id
+        assert ownership[name]["current_value"] == "own"
     finally:
         parameters.delete_parameter_context(parent_ctx)
 

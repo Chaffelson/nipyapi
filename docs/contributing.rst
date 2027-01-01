@@ -313,7 +313,7 @@ Fixture scoping conventions:
 
 * **Session-scoped** - expensive setup shared across all tests (connections, base infrastructure)
 * **Function-scoped** - per-test isolation (test-specific process groups, cleanup)
-* **Shared fixtures go in conftest.py** - not in individual test files
+* **Fixtures and setup helpers live only in conftest.py** - test modules (``tests/test_*.py``) contain tests, ``Test*`` classes holding them, and pytest's ``setup_*`` / ``teardown_*`` hooks. When a test needs setup, extend or add a fixture in ``conftest.py``, building on the existing ``fix_*`` fixtures so cleanup is shared. ``resources/scripts/check_test_helpers.py`` enforces this in ``make lint`` (run by CI) and as a pre-commit hook.
 
 .. warning:: **Test Object Namespace**
 

@@ -2,16 +2,17 @@
 
 import logging
 import os
-import urllib.request
+import urllib.parse
 from typing import Optional
 
 import nipyapi
+
+from ._parameter_plan import apply_changes, plan_changes, target_context
 
 log = logging.getLogger(__name__)
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-# pylint: disable=too-many-branches,too-many-statements
 def upload_asset(
     process_group_id: Optional[str] = None,
     context_id: Optional[str] = None,
@@ -25,6 +26,23 @@ def upload_asset(
 
     This function uploads a file (from local path or URL) as an asset to a
     parameter context, and can optionally update a parameter to reference it.
+
+    If the context already holds an asset with the same name and the same
+    content (its SHA-256 digest matches the file's), the upload is skipped and
+    the existing asset is used. Otherwise the file is uploaded; under a name
+    already in the context, NiFi replaces that asset's content and keeps its ID,
+    so parameters bound to it stay bound, and NiFi restarts the components that
+    reference it. URL downloads must use http or https and
+    are bounded by ``nipyapi.config.long_max_wait`` and
+    ``nipyapi.config.asset_download_max_bytes``. Logs and errors name the file,
+    not the URL, which can carry credentials.
+
+    When param_name is given, the asset is uploaded to and bound in the context
+    that defines the parameter, which may be an inherited one. The binding keeps
+    the parameter's sensitivity and description, and is skipped when the
+    parameter already references the asset. A parameter not defined in any
+    context is created in the given context. A parameter that a parameter
+    provider supplies raises ValueError before anything is uploaded.
 
     Args:
         process_group_id: Process group to find parameter context from.
@@ -42,10 +60,11 @@ def upload_asset(
 
     Returns:
         dict with keys: asset_id, asset_name, asset_digest, context_id,
-        context_name, and parameter_updated.
+        context_name, uploaded, and parameter_updated.
 
     Raises:
-        ValueError: Missing required parameters or file not found
+        ValueError: Missing required parameters, file not found, or a
+            download that fails or breaks the limits
 
     Example::
 
@@ -80,80 +99,58 @@ def upload_asset(
             "Either file_path or url is required "
             + "(or set NIFI_ASSET_FILE_PATH or NIFI_ASSET_URL)"
         )
-    # Resolve context ID from process group if needed
-    context_name = None
-    if context_id is None:
-        log.info("Finding parameter context from process group %s", process_group_id)
-        pg = nipyapi.canvas.get_process_group(process_group_id, identifier_type="id")
-        if pg is None:
-            raise ValueError(f"Process group not found: {process_group_id}")
-        if not pg.component.parameter_context:
-            raise ValueError(f"Process group '{pg.component.name}' has no parameter context")
-        context_id = pg.component.parameter_context.id
-        context_name = pg.component.parameter_context.component.name
-        log.info("Using parameter context: %s (%s)", context_name, context_id)
-    else:
-        # Get context name for output
-        ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-        if ctx is None:
-            raise ValueError(f"Parameter context not found: {context_id}")
-        context_name = ctx.component.name
 
-    # Get file content
-    file_bytes = None
-    if url:
-        log.info("Downloading from URL: %s", url)
-        try:
-            with urllib.request.urlopen(url) as response:
-                file_bytes = response.read()
-            if filename is None:
-                # Extract filename from URL
-                filename = url.split("/")[-1].split("?")[0]
-            log.info("Downloaded %d bytes as %s", len(file_bytes), filename)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            raise ValueError(f"Failed to download from URL: {e}") from e
-    elif file_path:
-        if not os.path.exists(file_path):
-            raise ValueError(f"File not found: {file_path}")
-        log.info("Reading from file: %s", file_path)
-        with open(file_path, "rb") as f:
-            file_bytes = f.read()
-        if filename is None:
-            filename = os.path.basename(file_path)
-        log.info("Read %d bytes from %s", len(file_bytes), file_path)
+    ctx = target_context(process_group_id, context_id)
+    if file_path and not os.path.exists(file_path):
+        raise ValueError(f"File not found: {file_path}")
 
-    # Upload the asset
-    log.info("Uploading asset '%s' to context %s", filename, context_id)
-    asset = nipyapi.parameters.upload_asset(
-        context_id=context_id, file_bytes=file_bytes, filename=filename
-    )
-    log.info("Uploaded asset: %s (%s)", asset["name"], asset["id"])
+    # The asset lives in the context that defines the parameter
+    asset_context_id, asset_context_name = ctx.id, ctx.component.name
+    owner = None
+    if param_name:
+        owner = nipyapi.parameters.get_parameter_ownership_map(ctx.id).get(param_name)
+        if owner:
+            asset_context_id, asset_context_name = owner["context_id"], owner["context_name"]
+            if owner["provided"]:
+                raise ValueError(
+                    f"Parameter '{param_name}' is supplied by a parameter provider "
+                    f"in context {asset_context_name}; it cannot be bound to an asset"
+                )
+    log.info("Using parameter context: %s (%s)", asset_context_name, asset_context_id)
+
+    if filename is None:
+        filename = (
+            urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
+            if url
+            else os.path.basename(file_path)
+        )
+    file_bytes = nipyapi.utils.read_bytes(file_path=file_path, url=url)
+    asset = nipyapi.parameters.ensure_asset(asset_context_id, filename, file_bytes)
+    uploaded = asset["uploaded"]
 
     result = {
         "asset_id": asset["id"],
         "asset_name": asset["name"],
         "asset_digest": asset["digest"],
-        "context_id": context_id,
-        "context_name": context_name,
+        "context_id": asset_context_id,
+        "context_name": asset_context_name,
+        "uploaded": str(uploaded).lower(),
         "parameter_updated": "false",
     }
 
-    # Optionally update parameter to reference the asset
-    if param_name:
-        log.info("Updating parameter '%s' to reference asset", param_name)
+    if not param_name:
+        return result
+    result["parameter_name"] = param_name
 
-        # Get context for update
-        ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-
-        # Prepare parameter with asset reference
-        param = nipyapi.parameters.prepare_parameter_with_asset(
-            name=param_name, asset_id=asset["id"], asset_name=asset["name"]
-        )
-
-        # Update the parameter
-        nipyapi.parameters.upsert_parameter_to_context(ctx, param)
+    binding = {param_name: asset}
+    plan = plan_changes(
+        ctx.id,
+        owner_values=binding if owner else None,
+        target_values=None if owner else binding,
+    )
+    updated = apply_changes(plan)
+    result["parameter_updated"] = str(bool(updated)).lower()
+    if updated:
         log.info("Updated parameter '%s' to reference '%s'", param_name, asset["name"])
-        result["parameter_updated"] = "true"
-        result["parameter_name"] = param_name
 
     return result

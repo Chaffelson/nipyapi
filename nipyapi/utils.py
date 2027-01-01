@@ -11,6 +11,7 @@ import operator
 import os
 import re
 import time
+import urllib.parse
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timezone
@@ -30,12 +31,15 @@ __all__ = [
     "load",
     "fs_read",
     "fs_write",
+    "read_bytes",
     "filter_obj",
     "is_uuid",
     "resolve_entity",
     "resolve_schedule_state",
     "wait_to_complete",
     "wait_for_request",
+    "wait_for_validation",
+    "needs_property_write",
     "is_endpoint_up",
     "set_endpoint",
     "infer_object_label_from_class",
@@ -103,9 +107,12 @@ def resolve_entity(  # pylint: disable=too-many-arguments,too-many-positional-ar
             e.g., nipyapi.canvas.get_processor, nipyapi.versioning.get_registry_client
         expected_type: The class the result should be (e.g., nipyapi.nifi.ProcessorEntity).
             Used to validate object inputs and for error messages.
-        strict (bool): Error handling mode:
+        strict (bool or str): Error handling mode:
             - True (default): 0 matches -> ValueError, multiple -> ValueError
             - False: 0 matches -> None, multiple -> list
+            - "missing": 0 matches -> ValueError, multiple -> list
+            - "ambiguous": 0 matches -> None, multiple -> ValueError; for
+              lookups where the entity may be absent but must be unique
         greedy (bool): For name matching, True for partial match, False for exact.
         identifier_type (str): How to interpret string identifiers:
             - "auto" (default): UUID format -> ID lookup, else -> name lookup
@@ -113,11 +120,12 @@ def resolve_entity(  # pylint: disable=too-many-arguments,too-many-positional-ar
             - "name": Force name lookup
 
     Returns:
-        Entity object of expected_type (or None/list if strict=False).
+        Entity object of expected_type, or None / list where strict allows.
 
     Raises:
         TypeError: If identifier is not a string or instance of expected_type.
-        ValueError: If strict=True and 0 or multiple matches are found.
+        ValueError: If strict is not a bool, "missing" or "ambiguous", or if
+            0 or multiple matches are found where strict forbids them.
 
     Examples:
         # In canvas.py action functions
@@ -217,18 +225,24 @@ def _call_getter(getter_func, identifier, identifier_type, greedy):
 
 
 def _apply_strict_mode(result, identifier, strict):
-    """Apply strict mode handling: raise on 0 or multiple matches."""
-    if not strict:
+    """Apply strict mode handling: raise on 0 and/or multiple matches."""
+    if strict not in (True, False, "missing", "ambiguous"):
+        raise ValueError("strict must be True, False, 'missing' or 'ambiguous'")
+    if strict is False:
         return result
 
     if result is None or (isinstance(result, list) and len(result) == 0):
-        raise ValueError(f"Not found: {identifier!r}")
+        if strict in (True, "missing"):
+            raise ValueError(f"Not found: {identifier!r}")
+        return None
 
     if isinstance(result, list) and len(result) > 1:
-        raise ValueError(
-            f"Ambiguous: {identifier!r} matched {len(result)} entities. "
-            f"Use a more specific identifier or identifier_type='id'."
-        )
+        if strict in (True, "ambiguous"):
+            raise ValueError(
+                f"Ambiguous: {identifier!r} matched {len(result)} entities. "
+                f"Use a more specific identifier or identifier_type='id'."
+            )
+        return result
 
     return result[0] if isinstance(result, list) else result
 
@@ -403,6 +417,55 @@ def fs_read(file_path):
         raise e
 
 
+def read_bytes(file_path=None, url=None):
+    """
+    Return the bytes of a local file, or of an http or https download.
+
+    Downloads wait up to ``config.long_max_wait`` and are limited to
+    ``config.asset_download_max_bytes``. A URL can carry credentials, so
+    errors name only the last part of its path and, for a refused download,
+    the HTTP status.
+
+    Args:
+        file_path (str): Local file to read.
+        url (str): http or https URL to download; used when file_path is not given.
+
+    Returns:
+        bytes: The content.
+
+    Raises:
+        ValueError: Neither or both sources are given, the file is not found,
+            the URL is not http or https, or the download fails or is too large.
+    """
+    if bool(file_path) == bool(url):
+        raise ValueError("Give exactly one of file_path or url")
+    if file_path:
+        if not os.path.exists(file_path):
+            raise ValueError(f"File not found: {file_path}")
+        with open(file_path, "rb") as f:
+            return f.read()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("URL must use http or https")
+    name = parsed.path.rsplit("/", 1)[-1]
+    limit = nipyapi.config.asset_download_max_bytes
+    too_large = f"Download of '{name}' exceeds the {limit}-byte limit"
+    try:
+        with requests.get(url, stream=True, timeout=nipyapi.config.long_max_wait) as response:
+            if not response.ok:
+                raise ValueError(f"Failed to download '{name}': HTTP {response.status_code}")
+            if int(response.headers.get("Content-Length") or 0) > limit:
+                raise ValueError(too_large)
+            data = bytearray()
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ValueError(too_large)
+    except requests.RequestException as e:
+        raise ValueError(f"Failed to download '{name}': {type(e).__name__}") from None
+    return bytes(data)
+
+
 def filter_obj(obj, value, key, greedy=True):
     """
     Implements a custom filter method because native datatypes don't have
@@ -497,19 +560,34 @@ def wait_to_complete(test_function, *args, **kwargs):
     raise ValueError("Timed Out waiting for {0} to complete".format(test_function.__name__))
 
 
-def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_max_wait=None):
+def wait_for_request(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    get_request,
+    delete_request,
+    nipyapi_delay=None,
+    nipyapi_max_wait=None,
+    request_attr="request",
+    complete_attr="complete",
+):
     """Wait for a submitted NiFi request and delete it only after completion.
 
-    An unfinished request is not deleted on timeout, polling error or interruption:
-    deleting it would cancel the operation. Individual verification result outcomes
-    are returned unchanged; only the request-level failure_reason raises an error.
+    An unfinished request is not deleted on timeout, polling error or interruption,
+    because deleting a NiFi request cancels the operation: a parameter context
+    update stops partway and leaves the components it stopped stopped, and a drop
+    stops with FlowFiles still queued. The operation instead runs to completion on
+    the server, and NiFi expires the finished request itself. Individual
+    verification result outcomes are returned unchanged; only the request-level
+    failure_reason raises an error.
 
     Args:
         get_request: Bound callback returning an entity with a request DTO whose
-            complete and failure_reason fields describe the operation.
+            completion and failure_reason fields describe the operation.
         delete_request: Bound callback deleting the submitted request.
         nipyapi_delay (float): Poll interval; defaults to config.short_retry_delay.
         nipyapi_max_wait (float): Timeout; defaults to config.short_max_wait.
+        request_attr (str): Entity attribute holding the request DTO; defaults to
+            "request". A drop request uses "drop_request".
+        complete_attr (str): DTO field that is truthy once the request has
+            completed; defaults to "complete". A drop request uses "finished".
 
     Returns:
         The completed request DTO, retained before deletion.
@@ -521,8 +599,8 @@ def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_ma
     """
 
     def completed():
-        request = get_request().request
-        return request if request.complete else False
+        request = getattr(get_request(), request_attr)
+        return request if getattr(request, complete_attr) else False
 
     result = wait_to_complete(
         completed,
@@ -542,6 +620,76 @@ def wait_for_request(get_request, delete_request, nipyapi_delay=None, nipyapi_ma
     if result.failure_reason:
         raise ValueError(result.failure_reason)
     return result
+
+
+def needs_property_write(component, properties):
+    """Return True if writing the requested properties would change a component.
+
+    For ensure functions, which should only write when something changed. A
+    requested sensitive property always counts as a change, because NiFi reads
+    sensitive values back masked and they cannot be compared. Only the requested
+    keys are compared; properties not requested are ignored. NiFi holds values as
+    strings, so a requested number or bool is compared as NiFi would store it
+    (5 as "5", True as "true").
+
+    Args:
+        component: A component DTO with descriptors and properties, such as
+            ControllerServiceDTO or ParameterProviderDTO.
+        properties (dict): The requested property names and values.
+
+    Returns:
+        bool: True if any requested property is sensitive or differs.
+    """
+    descriptors = component.descriptors or {}
+    current = component.properties or {}
+    return any(
+        getattr(descriptors.get(key), "sensitive", False)
+        or current.get(key) != _as_property_string(value)
+        for key, value in (properties or {}).items()
+    )
+
+
+def _as_property_string(value):
+    """Return a requested property value as NiFi stores it; None stays None."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def wait_for_validation(get_entity, nipyapi_max_wait=None):
+    """Wait until a component's validation_status is no longer VALIDATING.
+
+    Reads entity.component.validation_status, which processor, controller
+    service, parameter provider and registry client DTOs all carry. This only
+    waits for NiFi to finish validating; it does not run the verify_* checks.
+    NiFi's own start and enable calls already retry while a component is
+    validating, so call this when you need the settled status itself.
+
+    Args:
+        get_entity: Zero-argument callable returning a fresh component entity.
+        nipyapi_max_wait (float): Timeout; defaults to config.long_max_wait,
+            because slow validations (a service that contacts an external
+            system) are what this waits for.
+
+    Returns:
+        The refreshed entity, whose status is VALID, INVALID or similar.
+
+    Raises:
+        ValueError: Timed out while still VALIDATING.
+    """
+
+    def validated():
+        entity = get_entity()
+        return entity if entity.component.validation_status != "VALIDATING" else False
+
+    return wait_to_complete(
+        validated,
+        nipyapi_max_wait=(
+            nipyapi.config.long_max_wait if nipyapi_max_wait is None else nipyapi_max_wait
+        ),
+    )
 
 
 def is_endpoint_up(endpoint_url):  # pylint: disable=too-many-return-statements

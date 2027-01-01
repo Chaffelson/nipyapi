@@ -73,7 +73,9 @@ def stop_flow(
     # Disable controllers only if explicitly requested
     if disable_controllers:
         log.debug("Disabling controller services...")
-        nipyapi.canvas.schedule_all_controllers(process_group_id, scheduled=False)
+        nipyapi.canvas.schedule_all_controllers(
+            process_group_id, scheduled=False, include_ancestors=False
+        )
         log.info("Stopped %s (controllers disabled)", pg_name)
     else:
         log.info("Stopped %s (controllers still enabled)", pg_name)

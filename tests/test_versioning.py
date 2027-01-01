@@ -250,6 +250,14 @@ def test_ensure_registry_client_updates_existing():
     # Client ID should be the same (updated, not recreated)
     assert updated.id == initial.id
 
+    # The same properties again write nothing
+    again = versioning.ensure_registry_client(
+        name=client_name,
+        reg_type='org.apache.nifi.github.GitHubFlowRegistryClient',
+        properties={'Default Branch': 'develop'}
+    )
+    assert again.revision.version == updated.revision.version
+
     # Clean up
     versioning.delete_registry_client(updated)
 
@@ -360,6 +368,34 @@ def test_list_git_registry_buckets():
                 or 'not found' in err or 'service unavailable' in err
     finally:
         versioning.delete_registry_client(client)
+
+
+def test_ensure_registry_client_exact_name_git(fix_reg_client):
+    """A Git client whose name only starts with the requested name is not updated."""
+    longer = fix_reg_client.generate('_prod_old')
+    r = versioning.ensure_registry_client(
+        name=conftest.test_registry_client_name + '_prod',
+        reg_type=conftest.test_github_registry_client_type,
+        properties=dict(conftest.test_github_registry_client_properties),
+    )
+    assert r.id != longer.id
+
+
+def test_ensure_registry_client_exact_name_registry(fix_reg_client):
+    """A NiFi Registry client whose name only starts with the requested name is not recreated."""
+    longer = fix_reg_client.generate('_reg_old', reg_type=None, uri=conftest.test_registry_client_uri)
+    versioning.ensure_registry_client(
+        name=conftest.test_registry_client_name + '_reg', uri=conftest.test_another_registry_client_uri)
+    assert versioning.get_registry_client(longer.id, identifier_type='id').id == longer.id
+
+
+def test_ensure_registry_client_type_mismatch(fix_reg_client):
+    """An existing client of another type raises and is not deleted."""
+    existing = fix_reg_client.generate('_typed')
+    with pytest.raises(ValueError, match='has type'):
+        versioning.ensure_registry_client(
+            name=existing.component.name, uri=conftest.test_registry_client_uri)
+    assert versioning.get_registry_client(existing.id, identifier_type='id').id == existing.id
 
 
 def test_list_git_registry_flows():
@@ -601,6 +637,30 @@ def test_update_git_flow_ver_unversioned_pg(fix_pg):
     assert 'not under version control' in str(exc_info.value).lower()
 
 
+def test_update_git_flow_ver_revert_local_changes(fix_deployed_git_flow):
+    """revert_local_changes reverts only when the version changes; a current flow keeps its changes."""
+    pg = fix_deployed_git_flow.pg
+    proc_type = canvas.get_processor_type('GenerateFlowFile')
+    canvas.create_processor(
+        parent_pg=pg, processor=proc_type, location=(100, 100), name=conftest.test_basename + '_local_mod'
+    )
+    vci = versioning.get_version_info(pg).version_control_information
+    assert 'LOCALLY_MODIFIED' in vci.state
+
+    # Already at the target: no revert, the local change stays
+    versioning.update_git_flow_ver(pg, vci.version, revert_local_changes=True)
+    assert 'LOCALLY_MODIFIED' in versioning.get_version_info(pg).version_control_information.state
+
+    # A different target: reverted, then changed
+    v1_version = conftest.get_git_registry_version_v1()
+    target = v1_version if vci.version == fix_deployed_git_flow.latest_version \
+        else fix_deployed_git_flow.latest_version
+    versioning.update_git_flow_ver(pg, target, revert_local_changes=True)
+    after = versioning.get_version_info(pg).version_control_information
+    assert after.version == target
+    assert 'LOCALLY_MODIFIED' not in after.state
+
+
 def test_update_git_flow_ver_locally_modified_requires_revert(fix_deployed_git_flow):
     """Test that version change requires revert when PG has local modifications.
 
@@ -709,6 +769,23 @@ def test_revert_flow_ver_wait_false(fix_deployed_git_flow):
         return vci.version_control_information.state != 'LOCALLY_MODIFIED'
 
     nipyapi.utils.wait_to_complete(_revert_complete)
+
+
+def test_revert_flow_ver_wait_true_then_update_on_unmodified_flow(fix_deployed_git_flow):
+    """A version change straight after waiting for a no-op revert uses a current revision."""
+    pg = canvas.get_process_group(fix_deployed_git_flow.pg.id, 'id')
+    vci = versioning.get_version_info(pg)
+    assert 'LOCALLY_MODIFIED' not in vci.version_control_information.state
+    current_version = vci.version_control_information.version
+    v1_version = conftest.get_git_registry_version_v1()
+    target = v1_version \
+        if current_version == fix_deployed_git_flow.latest_version \
+        else fix_deployed_git_flow.latest_version
+
+    versioning.revert_flow_ver(pg, wait=True)
+    result = versioning.update_git_flow_ver(pg.id, target, identifier_type='id')
+
+    assert result.request.complete
 
 
 def test_revert_flow_ver_already_up_to_date(fix_deployed_git_flow):
@@ -870,9 +947,9 @@ def test_get_local_modifications_with_changes(fix_deployed_git_flow):
 # They test the parameter_context_handling option for Git-based registries.
 
 
-def test_deploy_git_flow_parameter_context_keep_existing(fix_deployed_git_flow_shared):
+def test_deploy_git_flow_parameter_context_keep_existing(fix_param_inheritance_flow):
     """Test deploying flow with KEEP_EXISTING reuses existing parameter contexts."""
-    client = fix_deployed_git_flow_shared.client
+    client = fix_param_inheritance_flow
     root_id = canvas.get_root_pg_id()
 
     # First deployment - creates the parameter contexts
@@ -914,29 +991,10 @@ def test_deploy_git_flow_parameter_context_keep_existing(fix_deployed_git_flow_s
     # Verify context names are unchanged (no numbered suffix)
     assert ctx2.component.name == 'nipyapi_test_param_parent'
 
-    # Cleanup: delete pg2 and contexts
-    canvas.delete_process_group(pg2, force=True)
-    _cleanup_param_inheritance_contexts()
 
-
-def _cleanup_param_inheritance_contexts():
-    """Clean up parameter contexts created by param inheritance tests.
-
-    Deletes in multiple passes to handle inheritance order.
-    """
-    # Multiple passes to handle parent->child dependencies
-    for _ in range(3):
-        for ctx in nipyapi.parameters.list_all_parameter_contexts():
-            if 'nipyapi_test_param' in ctx.component.name:
-                try:
-                    nipyapi.parameters.delete_parameter_context(ctx)
-                except Exception:
-                    pass  # May fail due to inheritance order, retry next pass
-
-
-def test_deploy_git_flow_parameter_context_replace(fix_deployed_git_flow_shared):
+def test_deploy_git_flow_parameter_context_replace(fix_param_inheritance_flow):
     """Test deploying flow with REPLACE creates new numbered parameter contexts."""
-    client = fix_deployed_git_flow_shared.client
+    client = fix_param_inheritance_flow
     root_id = canvas.get_root_pg_id()
 
     # First deployment - creates the parameter contexts
@@ -977,15 +1035,10 @@ def test_deploy_git_flow_parameter_context_replace(fix_deployed_git_flow_shared)
     assert parent_ctx_name_2 != parent_ctx_name_1, "REPLACE should create numbered context"
     assert 'nipyapi_test_param_parent' in parent_ctx_name_2
 
-    # Cleanup: delete both PGs and contexts
-    canvas.delete_process_group(pg1, force=True)
-    canvas.delete_process_group(pg2, force=True)
-    _cleanup_param_inheritance_contexts()
 
-
-def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_git_flow_shared):
+def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_param_inheritance_flow):
     """Test that parameter context inheritance is preserved on deploy."""
-    client = fix_deployed_git_flow_shared.client
+    client = fix_param_inheritance_flow
     root_id = canvas.get_root_pg_id()
 
     # Deploy the flow
@@ -1025,6 +1078,55 @@ def test_deploy_git_flow_parameter_context_inheritance_preserved(fix_deployed_gi
     assert 'parent_param' in parent_params
     assert parent_params['parent_param'] == 'parent_value'
 
-    # Cleanup: delete PG and contexts
-    canvas.delete_process_group(pg, force=True)
-    _cleanup_param_inheritance_contexts()
+
+def test_deploy_git_registry_flow_with_name(fix_deployed_git_flow_shared):
+    """The deployed group takes the requested name instead of the flow's."""
+    shared = fix_deployed_git_flow_shared
+    pg_name = conftest.test_basename + '_deploy_named'
+    pg = versioning.deploy_git_registry_flow(
+        registry_client_id=shared.client.id,
+        bucket_id=shared.bucket_id,
+        flow_id=shared.flow_id,
+        parent_id=canvas.get_root_pg_id(),
+        location=(600, 600),
+        name=pg_name,
+    )
+    try:
+        assert pg.component.name == pg_name
+    finally:
+        canvas.delete_process_group(pg, force=True)
+
+
+def test_verify_registry_client(fix_git_reg_client):
+    """Returns NiFi's verification step results for the client."""
+    client = fix_git_reg_client.generate('_verify')
+    results = versioning.verify_registry_client(client.component.name)
+    assert results
+    assert all(isinstance(r, nifi.ConfigVerificationResultDTO) for r in results)
+
+
+def test_update_registry_client_sends_only_requested(fix_reg_client, monkeypatch):
+    """Only the requested properties are sent, never the read-back set.
+
+    A sensitive value reads back masked, so resending the read-back set would
+    store the mask as the secret. A token and its mask both read back as
+    '********', so a spy records the sent keys and calls the real method.
+    """
+    client = fix_reg_client.generate('_update_only')
+    sent = []
+    real_update = nifi.ControllerApi.update_flow_registry_client
+
+    def spy(self, body, id, **kwargs):  # pylint: disable=redefined-builtin
+        sent.append(set(body.component.properties))
+        return real_update(self, body, id, **kwargs)
+
+    monkeypatch.setattr(nifi.ControllerApi, 'update_flow_registry_client', spy)
+    versioning.update_registry_client(client, properties={'Default Branch': 'develop'})
+    assert sent == [{'Default Branch'}]
+
+
+def test_update_registry_client_keeps_token(fix_git_reg_client):
+    """A client with a token still reaches its repository after another property is updated."""
+    client = fix_git_reg_client.generate('_update_token')
+    versioning.update_registry_client(client, properties={'Default Branch': 'main'})
+    assert versioning.list_git_registry_buckets(client.id)

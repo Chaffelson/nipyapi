@@ -121,6 +121,48 @@ def test_fs_read(tmpdir):
         _ = utils.fs_read(file_path='/dev/AlmostCertainlyNotAValidReadDevice')
 
 
+def test_read_bytes(tmpdir):
+    """Local files are read as bytes; bad arguments and non-http URLs are refused."""
+    test_file = tmpdir.join("drv.jar")
+    test_file.write_binary(b"\x00\x01jar")
+    assert utils.read_bytes(file_path=str(test_file)) == b"\x00\x01jar"
+
+    with pytest.raises(ValueError, match="File not found"):
+        utils.read_bytes(file_path=str(tmpdir.join("missing.jar")))
+    with pytest.raises(ValueError, match="exactly one"):
+        utils.read_bytes()
+    with pytest.raises(ValueError, match="exactly one"):
+        utils.read_bytes(file_path=str(test_file), url="https://example.invalid/a.jar")
+    with pytest.raises(ValueError, match="must use http or https"):
+        utils.read_bytes(url="file:///etc/passwd")
+
+
+def test_read_bytes_download():
+    """Downloads return their bytes, are size-limited, and errors hide the URL."""
+    from unittest.mock import MagicMock
+
+    import requests
+
+    url = "https://user:secret@example.invalid/drv.jar?token=hidden"
+    ok = MagicMock(ok=True, headers={})
+    ok.iter_content.return_value = [b"ab", b"cd"]
+    ok.__enter__.return_value = ok
+    with patch("nipyapi.utils.requests.get", return_value=ok) as get:
+        assert utils.read_bytes(url=url) == b"abcd"
+    assert get.call_args.kwargs["timeout"] == config.long_max_wait
+
+    with patch.object(config, "asset_download_max_bytes", 3), patch(
+        "nipyapi.utils.requests.get", return_value=ok
+    ):
+        with pytest.raises(ValueError, match="'drv.jar' exceeds the 3-byte limit"):
+            utils.read_bytes(url=url)
+
+    with patch("nipyapi.utils.requests.get", side_effect=requests.ConnectionError(url)):
+        with pytest.raises(ValueError, match="'drv.jar': ConnectionError") as err:
+            utils.read_bytes(url=url)
+    assert "secret" not in str(err.value) and "hidden" not in str(err.value)
+
+
 def test_filter_obj(fix_pg):
     f_pg = fix_pg.generate()
     t_1 = ['pie']
@@ -142,6 +184,16 @@ def test_filter_obj(fix_pg):
     assert isinstance(r4, nifi.ProcessGroupEntity)
     r5 = utils.filter_obj([], '', '')
     assert r5 is None
+
+
+def test_filter_obj_exact_name_is_case_sensitive():
+    """An exact (non-greedy) name lookup matches the same name and case only."""
+    services = [
+        nifi.ControllerServiceEntity(id=f"id-{n}", component=nifi.ControllerServiceDTO(name=n))
+        for n in ("CSV Reader", "csv reader", "CSV Reader Extra")
+    ]
+    assert utils.filter_obj(services, "CSV Reader", "name", greedy=False) is services[0]
+    assert utils.filter_obj(services, "CSV READER", "name", greedy=False) is None
 
 
 def test_wait_to_complete(monkeypatch):
@@ -242,6 +294,29 @@ def test_wait_for_request(scenario):
         assert events == ['poll', 'poll', 'delete']
 
 
+@pytest.mark.parametrize('scenario', ['success', 'server'])
+def test_wait_for_request_named_fields(scenario):
+    """A drop request names its DTO attribute and completion field."""
+    events = []
+    finished = nifi.DropRequestDTO(finished=True, failure_reason=(
+        'drop failed' if scenario == 'server' else None))
+    responses = iter([nifi.DropRequestDTO(finished=False), finished])
+
+    def get_request():
+        events.append('poll')
+        return nifi.DropRequestEntity(drop_request=next(responses))
+
+    kwargs = {'nipyapi_delay': 0, 'nipyapi_max_wait': 1,
+              'request_attr': 'drop_request', 'complete_attr': 'finished'}
+    if scenario == 'server':
+        with pytest.raises(ValueError, match='^drop failed$'):
+            utils.wait_for_request(get_request, lambda: events.append('delete'), **kwargs)
+    else:
+        assert utils.wait_for_request(
+            get_request, lambda: events.append('delete'), **kwargs) is finished
+    assert events == ['poll', 'poll', 'delete']
+
+
 def test_wait_for_request_timing(monkeypatch):
     """Delegate timing to the existing polling utility, with runtime defaults."""
     timings = []
@@ -261,6 +336,63 @@ def test_wait_for_request_timing(monkeypatch):
         {'nipyapi_delay': 0.25, 'nipyapi_max_wait': 7},
         {'nipyapi_delay': 1, 'nipyapi_max_wait': 99},
     ]
+
+
+def test_needs_property_write():
+    """Only a differing or sensitive requested property needs a write."""
+    component = nifi.ControllerServiceDTO(
+        properties={'Greeting': 'hi', 'Password': '********', 'Other': 'x'},
+        descriptors={'Password': nifi.PropertyDescriptorDTO(name='Password', sensitive=True)})
+    assert not utils.needs_property_write(component, None)
+    assert not utils.needs_property_write(component, {'Greeting': 'hi'})
+    assert utils.needs_property_write(component, {'Greeting': 'hello'})
+    assert utils.needs_property_write(component, {'Password': '********'})
+    assert utils.needs_property_write(component, {'New': 'value'})
+
+
+def test_needs_property_write_non_string_values():
+    """A number or bool is compared as the string NiFi stores, so an unchanged rerun is no write."""
+    component = nifi.ControllerServiceDTO(
+        properties={'Size': '5', 'Enabled': 'true', 'Unset': None}, descriptors={})
+    assert not utils.needs_property_write(component, {'Size': 5, 'Enabled': True, 'Unset': None})
+    assert utils.needs_property_write(component, {'Size': 6})
+    assert utils.needs_property_write(component, {'Enabled': False})
+    assert utils.needs_property_write(component, {'Size': None})
+
+
+def test_wait_for_validation_settles(monkeypatch):
+    """Polls past VALIDATING and returns the entity once validation settles."""
+    # Zero delay keeps the polling fast; the delay is not under test
+    monkeypatch.setattr(conftest.nipyapi.config, 'short_retry_delay', 0)
+    states = iter(['VALIDATING', 'VALIDATING', 'VALID'])
+
+    def settling():
+        return nifi.ProcessorEntity(
+            component=nifi.ProcessorDTO(validation_status=next(states)))
+
+    assert utils.wait_for_validation(
+        settling, nipyapi_max_wait=1).component.validation_status == 'VALID'
+
+
+def test_wait_for_validation_times_out(monkeypatch):
+    """Raises once the wait expires while the component is still VALIDATING."""
+    monkeypatch.setattr(conftest.nipyapi.config, 'short_retry_delay', 0)
+
+    def pending():
+        return nifi.ControllerServiceEntity(
+            component=nifi.ControllerServiceDTO(validation_status='VALIDATING'))
+
+    with pytest.raises(ValueError, match='Timed Out'):
+        utils.wait_for_validation(pending, nipyapi_max_wait=0.05)
+
+
+def test_wait_for_validation_live(fix_cont):
+    """Returns the refreshed entity for a real controller service."""
+    cont = fix_cont()
+    result = utils.wait_for_validation(
+        lambda: conftest.nipyapi.canvas.get_controller(cont.id, 'id'))
+    assert result.id == cont.id
+    assert result.component.validation_status != 'VALIDATING'
 
 
 class TestIsUuid:
@@ -1135,6 +1267,44 @@ class TestResolveEntity:
 
         result = utils.resolve_entity("multiple", mock_getter, MockEntity, strict=False)
         assert result == entities
+
+    @pytest.mark.parametrize(
+        "strict, found, expected",
+        [
+            ("ambiguous", None, None),
+            ("ambiguous", "one", "one"),
+            ("ambiguous", "many", ValueError("Ambiguous")),
+            ("missing", None, ValueError("Not found")),
+            ("missing", "one", "one"),
+            ("missing", "many", "many"),
+        ],
+    )
+    def test_strict_names_one_check(self, strict, found, expected):
+        """strict='ambiguous' or 'missing' raises only for that case."""
+        class MockEntity:
+            pass
+
+        one, many = MockEntity(), [MockEntity(), MockEntity()]
+        results = {None: None, "one": one, "many": many}
+
+        def mock_getter(identifier, identifier_type="name", greedy=True):
+            return results[found]
+
+        if isinstance(expected, ValueError):
+            with pytest.raises(ValueError, match=str(expected)):
+                utils.resolve_entity("x", mock_getter, MockEntity, strict=strict)
+        else:
+            assert utils.resolve_entity("x", mock_getter, MockEntity, strict=strict) is results[expected]
+
+    def test_strict_rejects_unknown_mode(self):
+        """An unrecognised strict value is an error, not silently truthy."""
+        class MockEntity:
+            pass
+
+        with pytest.raises(ValueError, match="strict must be"):
+            utils.resolve_entity(
+                "x", lambda i, identifier_type="name", greedy=True: None, MockEntity, strict="yes"
+            )
 
 
 class TestResolveEntityIntegration:

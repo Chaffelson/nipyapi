@@ -42,8 +42,21 @@ once completion is observed, whether it succeeded or failed. A terminal request
 failure is raised with NiFi's diagnostic; if deletion also fails, that failure
 remains primary and a cleanup warning is logged. Deletion errors otherwise propagate.
 Timeouts, polling errors and interruptions do not delete an unfinished request:
-early deletion would cancel subsequent server-side steps. NiFi may continue the
-operation after the client stops waiting; interruption is not a rollback.
+deleting it would cancel the update partway, leaving the processors and services
+it stopped in that state. NiFi continues the operation after the client stops
+waiting and expires the finished request itself; interruption is not a rollback.
+
+Manage a provider's lifecycle with ``create_parameter_provider()``,
+``ensure_parameter_provider()``, ``delete_parameter_provider()`` and
+``verify_parameter_provider()``. ``ensure_parameter_provider`` looks the name up
+exactly and writes only on change. ``delete_parameter_provider`` defaults to an
+exact name match, and with ``delete_contexts=True`` removes the provider's
+contexts first, refusing while anything else still uses one.
+``create_parameter_provider`` and the provider delete itself raise NiFi's REST
+errors as ``ValueError`` with the response body, and the original
+``ApiException`` is its ``__cause__``. A context delete rejected during
+``delete_contexts=True``, and a rejected ``update_parameter_provider``, raise
+the ``ApiException`` itself.
 
 For a combined operation, use ``fetch_and_apply_parameter_provider(provider)``.
 The CLI form is ``nipyapi parameters fetch_and_apply_parameter_provider <provider-id>``; a UUID is looked up by ID automatically.
@@ -64,9 +77,15 @@ Keep secrets marked sensitive: values deliberately applied as ``NON_SENSITIVE``
 are readable from NiFi.
 
 The helpers preserve NiFi's diagnostics. Failed asynchronous operations raise
-``ValueError`` with the server's ``failure_reason``. REST failures propagate the
-original ``ApiException``, including its status, reason, headers, and response
-body. Fetch HTTP 500 errors also log a configuration/source-access/scope hint.
+``ValueError`` with the server's ``failure_reason``. Except for the provider
+calls noted above, REST failures propagate the original ``ApiException``,
+including its status, reason, headers, and response body. Fetch HTTP 500 errors
+also log a configuration/source-access/scope hint.
+A refused write or delete, whether from a stale revision or because the object's
+state blocks it (a running component, queued FlowFiles, an enabled service or a
+context still in use), can return ``400`` or ``409`` depending on whether NiFi
+runs as a single node or a cluster, so the response message says which. ``404``
+on a delete means the object is already gone.
 The generated clients retain their existing response-body DEBUG logging.
 
 Context inheritance and aliases
@@ -74,7 +93,9 @@ Context inheritance and aliases
 
 ``get_process_group_parameter_context(pg)`` reads the group's current binding;
 it returns ``None`` for an unbound group. ``set_inherited_parameter_contexts``
-prepends contexts in precedence order or replaces the inheritance list.
+prepends contexts in precedence order, replaces the inheritance list, appends
+contexts not already inherited, or removes listed contexts. The earliest
+inherited context wins a name conflict.
 
 .. code-block:: python
 

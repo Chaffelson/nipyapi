@@ -2,6 +2,89 @@
 History
 =======
 
+1.10.0 (unreleased)
+-------------------
+
+| Parameter provider lifecycle helpers, bulk purge, idempotent controller and registry client helpers, NAR coordinate checks
+
+No positional argument, default, or required parameter of an existing function has changed; new arguments are optional and keep the previous behaviour. The changes below can still affect a script.
+
+**Breaking Changes**
+
+Check scripts that use these: the same call can now fail, or return something different.
+
+- **purge_connection**: returns the completed ``DropRequestDTO`` instead of ``True``, and a failed drop raises ``ValueError``. ``delete_connection(purge=True)``, ``delete_process_group(force=True)`` and ``ci.purge_flowfiles`` call it and raise the same way; the output of ``ci.purge_flowfiles`` is unchanged.
+- **purge_process_group**: returns a list of completed ``DropRequestDTO``, one per connection, instead of ``[{connection_id: 'True'}]``. Each request's ``uri`` names its connection.
+- **delete_process_group(force=True)**: a refusal after the force steps raises ``ValueError`` with NiFi's message, as the first attempt does, instead of ``ApiException``.
+- **ensure_management_controller**: an existing service of another type raises ``ValueError``; previously the properties were applied to it. Several installed versions of the type with no ``bundle`` raise ``ValueError`` instead of ``AssertionError``.
+- **ensure_registry_client**: matches the name exactly; previously a partial match was accepted and the first match used, so a call that relied on a partial match now creates a new client. ``reg_type`` defaults to NiFi Registry, so ensuring an existing Git client needs ``reg_type`` (``ci.ensure_registry`` always passes it). Several clients with the name, or an existing client of another type, raise ``ValueError`` and nothing is changed. REST errors during the lookup raise; previously they were swallowed and a create was attempted.
+- **ci.configure_params**: values already set are not rewritten, so ``parameters_updated`` and ``parameters_count`` cover only the parameters written; the others are in the new key ``parameters_unchanged``. Sensitive values cannot be read back, so they are always written.
+- **ci.configure_inherited_params**: if any parameter is not found, nothing is written and ``parameters_updated`` is ``"0"``; previously the error was reported and the other parameters were still written. ``plan`` lists only the parameters to write and no longer includes values; new key ``parameters_unchanged``.
+- **ci.upload_asset**: only http and https URLs are downloaded, up to ``config.asset_download_max_bytes`` (256 MB), with ``config.long_max_wait`` as the timeout. With ``param_name``, the asset is uploaded to and bound in the context that defines the parameter, which may be inherited, and ``context_id`` and ``context_name`` name that context rather than the one passed.
+
+**Corrected Behaviour**
+
+Bug fixes whose results differ. The previous result was wrong, but a script may have relied on it.
+
+- **ci.configure_params**: forced every parameter to non-sensitive, so overriding a sensitive inherited parameter created a plain-text copy and updating a sensitive parameter failed; and turned ``None`` into the string ``"None"``, so a value could not be cleared. Parameters now keep their sensitivity and description, a new parameter is sensitive when an inherited one of the same name is, and ``None`` clears a value.
+- **get_parameter_ownership_map**: when a name was defined in a context and in a context it inherits, the map named the last inherited definition as the owner. It now names the definition NiFi resolves the value from: the context itself, then inherited contexts in order. Callers that write to the owning context could otherwise update a shared inherited context.
+- **ci.get_status**: the controller counts included services inherited from ancestor groups, so a flow counted its parent's services as its own. It now counts the group's own and descendant services, as ``ci.verify_config`` does.
+- **clear_all_bulletins**: clearing a group's bulletins also cleared the bulletins of services in its ancestor groups. It now clears only the group's own and descendant services.
+- **delete_process_group(force=True)**, **ci.start_flow**, **ci.stop_flow(disable_controllers=True)**, **ci.cleanup**: waited on every service the group can see, including those inherited from ancestor groups, which their requests do not change. An ancestor service in the other state, such as a shared root service, made them time out (``cleanup`` waited the full timeout and logged a warning). They now wait only on the group's own and descendant services.
+- **revert_flow_ver**: with ``wait=True`` it returned as soon as the version state was no longer locally modified. A group with no local changes reads ``UP_TO_DATE`` from the start, so it returned while NiFi was still applying the revert, and a version change made straight after failed with a stale revision. It now waits for the revert request to complete.
+- **update_registry_client**: sent every property it read back, so an update that did not resend the token stored NiFi's masked ``********`` as the token, and a working GitHub client then failed with ``401``. It now sends only the requested properties. ``ci.ensure_registry`` resends the token and was not affected.
+
+**Behaviour Changes**
+
+The same calls give the same results; these change how the work is done.
+
+- **ensure_management_controller**: an unchanged service is not disabled and re-enabled, and an enabled one is not re-enabled. A requested sensitive property reads back masked and cannot be compared, so a call that passes one still rewrites the service.
+- **ensure_registry_client**: an existing Git client is updated only when a requested property or the description would change; a requested sensitive property always counts as a change.
+- **schedule_processor** and **schedule_controller**: no run-status request is sent when the refreshed component is already in the target state (for a service, also when it is enabling or disabling towards it); the call still waits for the state, so a stopping processor's threads are still awaited. ``RUN_ONCE`` is always sent, and ``schedule_controller`` with its default ``refresh=False`` still sends, as the given entity may be stale.
+- **ci.configure_params**, **ci.configure_inherited_params**: plan their writes first, send one update per context, and skip values already set. Values are no longer logged at debug level.
+- **ci.upload_asset**: an asset already in the context with the same name and the same content (its SHA-256 digest matches) is used instead of uploaded again; new key ``uploaded`` says whether the call uploaded. Changed content under the same name is uploaded, and NiFi replaces the asset's content under the same ID and restarts the components that reference it. With ``param_name``, the binding keeps the parameter's sensitivity and description and is skipped when already in place.
+- **Longer waits**: ``purge_connection``, ``delete_controller``, ``schedule_controller``, ``schedule_all_controllers`` and stopping in ``schedule_process_group`` wait up to ``config.long_max_wait`` (previously ``config.short_max_wait`` or a fixed 15 or 30 seconds), so ``delete_process_group(force=True)`` and ``purge_process_group(stop=True)`` no longer fail when a processor is mid-task for a few seconds. A call that times out takes longer to do so. ``purge_connection`` deletes its finished drop request.
+- **Timeout messages**: ``schedule_process_group`` names the processors still running threads, and ``schedule_all_controllers`` the controller services not yet in the target state.
+- **ensure_controller**, **ensure_management_controller**: look up the existing service through ``get_controller`` / ``get_management_controller`` with ``strict="ambiguous"``. Several services with the name still raise ``ValueError``; the message is now the shared "Ambiguous: ..." one.
+- **delete_process_group**: ``force`` is no longer marked experimental.
+
+**New Features**
+
+- **ci.apply_parameters**: brings a parameter context, given directly or through a process group, to a declared state in one step. It appends ``inherited_contexts`` after those already inherited, uploads each of ``assets`` to the context that defines its parameter (reusing one with the same name and content, as ``ci.upload_asset`` does), then writes ``parameters`` in the context each is defined in (the target or an inherited context) and ``overrides`` in the target itself, creating a parameter there or overriding an inherited one, one update per context. Each plan entry reports its action (``UNCHANGED``, ``UPDATE``, ``BIND``, ``CREATE`` or ``OVERRIDE``) and a ``detail`` sentence stating where it is written and what else it affects. Values already set are skipped; inherited contexts and assets are written first, and unknown parameter names, a name written twice to one context, an asset for a parameter no context defines, or an asset for a sensitive parameter (which NiFi refuses) are returned as errors with no values written; an asset for an undefined parameter is not uploaded. An asset for a parameter a parameter provider supplies is refused before upload, here and in ``ci.upload_asset``. ``dry_run`` writes nothing. Env: ``NIFI_PARAMETERS``, ``NIFI_PARAMETER_OVERRIDES``, ``NIFI_PARAMETER_ASSETS``, ``NIFI_INHERITED_CONTEXTS``, ``NIFI_DRY_RUN``.
+- **parameters.ensure_parameter_context**: get or create a parameter context by exact name. An existing context is returned unchanged.
+- **Parameter providers**: new ``create_parameter_provider``, ``ensure_parameter_provider``, ``delete_parameter_provider`` and ``verify_parameter_provider``. ``ensure_parameter_provider`` matches the name exactly, writes only on change, and takes an ``allow_dynamic`` flag to set properties the provider type does not define. ``delete_parameter_provider`` defaults to an exact match, and with ``delete_contexts=True`` deletes the provider's contexts first, inheritors first, refusing while anything else uses one; new ``detach_inheritors`` argument (default ``False``) first removes the provided contexts from every other context's inheritance.
+- **set_inherited_parameter_contexts**: new ``append`` and ``remove`` modes; a context's own parameters take precedence, then inherited contexts in order. New ``skip_unchanged`` argument (default ``False``): an update that would leave the inheritance as it is (same contexts, same order) is not submitted and the call returns ``None``. A parameter context update stops and restarts the components that use the context, so reconciling no longer restarts them when nothing changed.
+- **get_parameter_ownership_map** and **get_parameter_context_hierarchy**: each parameter now reports ``asset_id``, and ``provided``, which is true when a parameter provider supplies it and NiFi does not let users set it.
+- **parameters.ensure_asset**: returns a context's asset with a given name and content, uploading the content only when the context has no asset with that name and SHA-256 digest; ``uploaded`` says whether it uploaded.
+- **utils.read_bytes**: reads a local file or downloads an http or https URL, within ``config.long_max_wait`` and ``config.asset_download_max_bytes``; errors name only the last part of the URL path.
+- **ensure_controller**: gets or creates a process-group controller service by exact name, writing only on change. Both controller ensures take a ``bundle`` to choose between installed versions of a type, and an ``allow_dynamic`` flag to set properties the type does not define.
+- **canvas.get_controller, canvas.get_management_controller, canvas.get_process_group**: new ``strict`` argument (default ``False``), taking the same values as ``utils.resolve_entity``: ``True`` raises when nothing or several match, ``"missing"`` only when nothing matches, ``"ambiguous"`` only when several match. ``get_controller`` also takes ``parent_pg``, ``descendants`` and ``include_ancestors`` to search one group's services, and ``get_process_group`` takes ``parent_pg`` and ``descendants`` to search one group's direct children. ``parent_pg`` accepts a ProcessGroupEntity, a UUID, an exact name that matches one group, or ``"root"``. Defaults search the whole canvas, as before.
+- **canvas.list_all_process_groups**: new ``descendants`` argument (default ``True``). ``False`` returns only the groups directly inside ``pg_id``, in one call.
+- **schedule_all_controllers**: new ``include_ancestors`` argument (default ``True``, unchanged behaviour). NiFi's bulk request changes only the services in the Process Group and its descendants; pass ``False`` so the wait and the strict check consider only those, rather than also waiting on services inherited from ancestor groups.
+- **purge_process_group(bulk=True)**: drops FlowFiles from every connection in the group and its child groups with one request, returned as a one-item list.
+- **versioning.update_git_flow_ver**: new ``revert_local_changes`` argument (default ``False``). When the version will change and the flow is locally modified, local changes are reverted first, which NiFi requires; a flow already at the target keeps its local changes. ``ci.change_flow_version`` passes it through (env ``NIFI_REVERT_LOCAL_CHANGES``).
+- **deploy_git_registry_flow**: new ``name`` argument names the deployed process group.
+- **verify_registry_client**: runs NiFi's verification for a flow registry client and returns the step results.
+- **extensions.read_nar_coordinate** and **extensions.get_installed_nar**: read a NAR's Maven coordinate from its manifest, and return the installed NAR matching a NAR file's coordinate and SHA-256 digest, or ``None``. ``upload_nar`` has a new ``skip_existing`` argument that returns that installed NAR instead of uploading again.
+- **ci.upload_nar**: new ``skip_existing`` argument (env ``NIFI_NAR_SKIP_EXISTING``), and the new ``uploaded`` key says whether the call installed the NAR, so a pipeline sharing a runtime can remove only the NARs it installed.
+- **ci.start_flow**: new ``strict`` argument (env ``NIFI_START_STRICT``, default ``False``) raises when a controller service does not enable, before any processor is started.
+- **ci.get_status**: new ``include_components`` argument (env ``NIFI_INCLUDE_COMPONENTS``) adds ``processors`` and ``controllers``, one dict per component with ``id``, ``name``, ``type``, ``status`` (processor run status or service state), ``validation_status`` and ``validation_errors``. They are the components behind the counts, so callers can filter for the ones they need.
+- **ci.list_flows**: each process group now reports ``registry_id``, ``bucket_id``, ``flow_id``, ``running_count`` and ``stopped_count``.
+- **profiles.switch**: accepts a dict of profile keys in place of a profile name, for example ``{"nifi_url": url, "nifi_bearer_token": token}``, so a process can connect to several instances in turn without a profiles file or environment variables. The dict is used as given: environment variables and the NiFi CLI properties file are not applied, and URLs are not changed apart from a trailing slash. An unknown key raises ``ValueError``. The dict is not logged, and ``switch`` returns ``None`` as the profile name.
+- **utils.resolve_entity**: ``strict`` also takes ``"missing"`` or ``"ambiguous"`` to raise for only that case. ``"ambiguous"`` suits lookups where the entity may be absent but must be unique: no match returns ``None`` and several matches raise. ``True`` and ``False`` are unchanged.
+- **utils.wait_for_validation**: waits until a component's ``validation_status`` is no longer ``VALIDATING``.
+- **utils.needs_property_write**: reports whether writing the requested properties would change a component; a requested sensitive property always counts.
+- **utils.wait_for_request**: new ``request_attr`` and ``complete_attr`` arguments name the request and completion fields.
+
+**Bug Fixes**
+
+- **purge_connection**: the failure path raised ``AttributeError`` instead of ``ValueError``, and finished drop requests were left on the server.
+- **ensure_registry_client**: the partial name match could update a differently named client such as ``prod_old``, or delete it when a NiFi Registry URI differed. See Breaking Changes.
+- **clear_process_group_bulletins**: NiFi's "nothing to clear" refusal was accepted only as ``400``; a cluster can report it with another 4xx status, which raised instead of returning ``None``. The docs no longer tie stale revisions and state conflicts to specific statuses.
+- **ci.upload_asset**: URL downloads had no timeout or size limit, and any scheme ``urllib`` supports, including ``file://``, was fetched. The URL, which can carry credentials or tokens, was logged at INFO and included in download errors; logs and errors now name the file and, for a refused download, the HTTP status. See Breaking Changes.
+- **get_bulletin_board docstring**: the warning level is ``WARNING``, not ``WARN``.
+- **verify_controller / verify_processor docstrings**: verification runs the type's own steps after property validation, and some of them connect to external systems. The docstrings said it never did.
+
 1.9.0 (2026-12-04)
 -------------------
 

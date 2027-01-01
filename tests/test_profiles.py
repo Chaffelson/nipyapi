@@ -642,6 +642,52 @@ empty-profile:
             # CRITICAL: Re-authenticate to restore session state
             nipyapi.profiles.switch(conftest.ACTIVE_PROFILE, login=True)
 
+    def test_switch_dict_connects(self):
+        """A dict of profile keys connects and logs in like the named profile."""
+        try:
+            label, _ = nipyapi.profiles.switch(conftest.active_profile_as_dict())
+
+            assert label is None
+            assert nipyapi.canvas.get_root_pg_id()
+        finally:
+            nipyapi.profiles.switch(conftest.ACTIVE_PROFILE, login=True)
+
+    def test_resolve_dict_ignores_environment(self):
+        """A dict is used as given: environment variables do not override it."""
+        with patch.dict(os.environ, {'NIFI_API_ENDPOINT': 'https://elsewhere.example.com/nifi-api',
+                                     'NIFI_BEARER_TOKEN': 'env-token'}):
+            config = nipyapi.profiles.resolve_profile_config(
+                {'nifi_url': 'https://host.example.com/runtime/nifi-api/',
+                 'nifi_bearer_token': 'dict-token'})
+
+        assert config['nifi_url'] == 'https://host.example.com/runtime/nifi-api'
+        assert config['nifi_bearer_token'] == 'dict-token'
+        assert config['nifi_verify_ssl'] is True
+        assert config['profile'] is None
+
+    def test_resolve_dict_rejects_unknown_keys(self):
+        """A misspelt key raises rather than being ignored."""
+        with pytest.raises(ValueError, match="Unknown profile keys: \\['nifi_token'\\]"):
+            nipyapi.profiles.resolve_profile_config(
+                {'nifi_url': 'https://host.example.com/nifi-api', 'nifi_token': 'x'})
+
+    def test_switch_dict_does_not_log_credentials(self, caplog):
+        """Credentials in a dict do not appear in the switch logs."""
+        config = conftest.active_profile_as_dict()
+        secrets = [
+            v for k, v in config.items()
+            if isinstance(v, str) and v and any(s in k for s in ('pass', 'secret', 'token'))
+        ]
+        if not secrets:
+            pytest.skip("Active profile has no secret values to check")
+        try:
+            with caplog.at_level('DEBUG', logger='nipyapi.profiles'):
+                nipyapi.profiles.switch(config)
+            for secret in secrets:
+                assert secret not in caplog.text
+        finally:
+            nipyapi.profiles.switch(conftest.ACTIVE_PROFILE, login=True)
+
 
 class TestAuthMethodDefinitions:
     """Test authentication method data structures."""

@@ -391,7 +391,7 @@ def get_default_profile_name():
 
 
 def resolve_profile_config(profile_name, profiles_file_path=None):
-    # pylint: disable=too-many-branches
+    # pylint: disable=too-many-branches,too-many-locals
     """
     Complete profile configuration resolution with environment overrides and absolute paths.
 
@@ -403,21 +403,38 @@ def resolve_profile_config(profile_name, profiles_file_path=None):
     CI/CD pipelines and containerized deployments where all configuration comes from
     the environment.
 
+    Explicit configuration: When profile_name is a dict, it is used as the profile
+    itself. It takes the same keys as a profile in the profiles file. Environment
+    variables and the NiFi CLI properties file are not applied, so the result depends
+    only on the dict. URLs are used as given.
+
     Args:
-        profile_name (str): Name of profile to resolve. Use "env" for pure environment
-                           variable configuration without a profiles file.
+        profile_name (str or dict): Name of profile to resolve, "env" for pure
+                           environment variable configuration, or a dict of profile
+                           keys.
         profiles_file_path (str, optional): Path to profiles YAML or JSON file.
                                           Default resolution handled by
                                           load_profiles_from_file(). Ignored when
-                                          profile_name is "env".
+                                          profile_name is "env" or a dict.
 
     Returns:
         dict: Fully resolved configuration with all paths and overrides applied
+
+    Raises:
+        ValueError: If the profile is not found, or a dict has keys that are not
+            profile keys
     """
     # Special "env" profile - explicit environment variable mode for CI/CD
     # This is strict: requires NIFI_API_ENDPOINT to be set. For auto-resolution
     # (env vars -> profile file fallback), use switch(None) instead.
-    if profile_name == "env":
+    explicit = isinstance(profile_name, dict)
+    if explicit:
+        unknown = sorted(set(profile_name) - set(DEFAULT_PROFILE_CONFIG))
+        if unknown:
+            raise ValueError(f"Unknown profile keys: {unknown}")
+        config = DEFAULT_PROFILE_CONFIG.copy()
+        config.update(profile_name)
+    elif profile_name == "env":
         if not utils.getenv("NIFI_API_ENDPOINT"):
             raise ValueError(
                 "Profile 'env' requires NIFI_API_ENDPOINT environment variable. "
@@ -439,29 +456,30 @@ def resolve_profile_config(profile_name, profiles_file_path=None):
         config = DEFAULT_PROFILE_CONFIG.copy()
         config.update(all_profiles[profile_name])
 
-    # Load and merge NiFi CLI properties file if specified
-    # (Environment variable can override which file to use)
-    properties_file = utils.getenv("NIPYAPI_NIFI_CLI_PROPERTIES_FILE") or config.get(
-        "nifi_cli_properties_file"
-    )
-    if properties_file:
-        properties_config = _load_nifi_cli_properties(properties_file)
-        config.update(properties_config)
-        log.debug("Merged NiFi CLI properties from: %s", properties_file)
+    if not explicit:
+        # Load and merge NiFi CLI properties file if specified
+        # (Environment variable can override which file to use)
+        properties_file = utils.getenv("NIPYAPI_NIFI_CLI_PROPERTIES_FILE") or config.get(
+            "nifi_cli_properties_file"
+        )
+        if properties_file:
+            properties_config = _load_nifi_cli_properties(properties_file)
+            config.update(properties_config)
+            log.debug("Merged NiFi CLI properties from: %s", properties_file)
 
-    # Apply environment variable overrides
-    for config_key, env_var in ENV_VAR_MAPPINGS:
-        # Use boolean parsing for SSL and warning flags
-        if config_key in (
-            "nifi_verify_ssl",
-            "registry_verify_ssl",
-            "suppress_ssl_warnings",
-        ):
-            env_value = utils.getenv_bool(env_var)
-            if env_value is not None:
-                config[config_key] = env_value
-        else:
-            config[config_key] = utils.getenv(env_var) or config[config_key]
+        # Apply environment variable overrides
+        for config_key, env_var in ENV_VAR_MAPPINGS:
+            # Use boolean parsing for SSL and warning flags
+            if config_key in (
+                "nifi_verify_ssl",
+                "registry_verify_ssl",
+                "suppress_ssl_warnings",
+            ):
+                env_value = utils.getenv_bool(env_var)
+                if env_value is not None:
+                    config[config_key] = env_value
+            else:
+                config[config_key] = utils.getenv(env_var) or config[config_key]
 
     # Apply smart defaults for SSL settings based on URL protocol
     if config.get("nifi_url") and config.get("nifi_verify_ssl") is None:
@@ -491,7 +509,7 @@ def resolve_profile_config(profile_name, profiles_file_path=None):
         config[path_key] = utils.resolve_relative_paths(config[path_key], cert_root)
 
     # Add profile name for reference
-    config["profile"] = profile_name
+    config["profile"] = None if explicit else profile_name
 
     return config
 
@@ -508,18 +526,20 @@ def switch(profile_name=None, profiles_file=None, login=True):
     mTLS (requires client_cert, client_key), and Basic auth (requires nifi_user/nifi_pass).
 
     Args:
-        profile_name (str, optional): Profile to switch to. None auto-resolves from
-            env vars or profiles file. "env" uses explicit environment variables.
-            Any other string uses that named profile from the profiles file.
+        profile_name (str or dict, optional): Profile to switch to. None auto-resolves
+            from env vars or profiles file. "env" uses explicit environment variables.
+            Any other string uses that named profile from the profiles file. A dict is
+            used as the profile itself, with the same keys as a profiles file entry; see
+            resolve_profile_config.
         profiles_file (str, optional): Path to profiles file. Defaults to
             NIPYAPI_PROFILES_FILE env var or nipyapi.config.default_profiles_file.
         login (bool, optional): Whether to attempt authentication. Defaults to True.
             If False, configures SSL/endpoints but skips login attempts.
 
     Returns:
-        tuple of (profile_name, metadata). Metadata varies by auth method: OIDC
-        returns token_data dict, Basic returns username string, mTLS and
-        login=False return None.
+        tuple of (profile_name, metadata). profile_name is None for a dict. Metadata
+        varies by auth method: OIDC returns token_data dict, Basic returns username
+        string, mTLS and login=False return None.
 
     Raises:
         ValueError: If profile not found or required authentication parameters are missing
@@ -535,6 +555,10 @@ def switch(profile_name=None, profiles_file=None, login=True):
         >>>
         >>> # Explicit environment variable mode for CI/CD (strict - fails if not set)
         >>> nipyapi.profiles.switch('env')
+        >>>
+        >>> # Explicit configuration, e.g. one of several runtimes in a single process
+        >>> nipyapi.profiles.switch({'nifi_url': 'https://host/nifi-api',
+        ...                          'nifi_bearer_token': token})
         >>>
         >>> # Custom profiles file
         >>> nipyapi.profiles.switch('production',
@@ -566,8 +590,10 @@ def switch(profile_name=None, profiles_file=None, login=True):
     # 2. Resolve target profile configuration
     # Default file resolution is handled by load_profiles_from_file()
     config = resolve_profile_config(profile_name, profiles_file)
+    # a dict can hold credentials, so it is never logged or returned
+    label = config["profile"]
 
-    log.info("Switching to profile: %s", profile_name)
+    log.info("Switching to profile: %s", label or "explicit configuration")
 
     # Initialize metadata tracking for different auth methods
     auth_metadata = None
@@ -580,7 +606,8 @@ def switch(profile_name=None, profiles_file=None, login=True):
 
     if not connect_to_nifi and not connect_to_registry:
         raise ValueError(
-            f"Profile '{profile_name}' has no nifi_url or registry_url - nothing to connect to"
+            f"Profile '{label or 'explicit configuration'}' has no nifi_url or registry_url"
+            " - nothing to connect to"
         )
 
     # 3. Clean teardown of existing connections (best effort)
@@ -747,10 +774,10 @@ def switch(profile_name=None, profiles_file=None, login=True):
     if config.get("github_registry_branch"):
         nipy_config.github_registry_branch = config["github_registry_branch"]
 
-    log.debug("Profile switch completed successfully: %s", profile_name)
+    log.debug("Profile switch completed successfully: %s", label or "explicit configuration")
 
     # Always return tuple (profile_name, metadata)
-    return profile_name, auth_metadata
+    return label, auth_metadata
 
 
 def list_profiles(profiles_file=None):

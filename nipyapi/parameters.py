@@ -1,7 +1,10 @@
+# pylint: disable=C0302
+
 """
 For Managing NiFi Parameter Contexts
 """
 
+import hashlib
 import logging
 
 import nipyapi
@@ -24,6 +27,10 @@ __all__ = [
     "get_parameter_provider",
     "list_all_parameter_provider_types",
     "get_parameter_provider_type",
+    "create_parameter_provider",
+    "ensure_parameter_provider",
+    "delete_parameter_provider",
+    "verify_parameter_provider",
     "update_parameter_provider",
     "fetch_parameter_provider",
     "apply_parameter_provider",
@@ -34,6 +41,7 @@ __all__ = [
     "list_all_parameter_contexts",
     "list_orphaned_contexts",
     "create_parameter_context",
+    "ensure_parameter_context",
     "delete_parameter_context",
     "get_parameter_context",
     "update_parameter_context",
@@ -50,6 +58,7 @@ __all__ = [
     # Asset functions
     "list_assets",
     "upload_asset",
+    "ensure_asset",
     "delete_asset",
     "prepare_parameter_with_asset",
 ]
@@ -113,6 +122,99 @@ def get_parameter_provider_type(identifier, identifier_type="name", greedy=True)
     return types
 
 
+def create_parameter_provider(name, provider_type, properties=None, bundle=None):
+    """Create a parameter provider.
+
+    NiFi does not require provider names to be unique, so a duplicate name
+    creates another provider. Properties are sent as given; a provider created
+    with invalid properties is returned with its validation errors.
+
+    Args:
+        name (str): Name for the new provider.
+        provider_type (str): Full provider class name, for example
+            "org.apache.nifi.parameter.EnvironmentVariableParameterProvider".
+        properties (dict): Optional property names and values.
+        bundle (BundleDTO or dict): Optional bundle with group, artifact and
+            version. When omitted, NiFi chooses the bundle and rejects a type
+            with several installed versions.
+
+    Returns:
+        ParameterProviderEntity: The new provider.
+
+    Raises:
+        ValueError: NiFi rejects the request, for example an unknown bundle.
+    """
+    if isinstance(bundle, dict):
+        bundle = nipyapi.nifi.BundleDTO(**bundle)
+    with nipyapi.utils.rest_exceptions():
+        return nipyapi.nifi.ControllerApi().create_parameter_provider(
+            body=nipyapi.nifi.ParameterProviderEntity(
+                revision=nipyapi.nifi.RevisionDTO(version=0),
+                component=nipyapi.nifi.ParameterProviderDTO(
+                    name=name, type=provider_type, properties=properties, bundle=bundle
+                ),
+            )
+        )
+
+
+def ensure_parameter_provider(
+    name, provider_type, properties=None, bundle=None, *, allow_dynamic=False
+):
+    """Get or create a parameter provider by exact name, updating changed properties.
+
+    The name must match exactly; several providers with that name raise. A
+    missing provider is created, then given its properties through
+    update_parameter_provider, so property names are checked on every run; if
+    they are rejected the new provider is left without them. An existing one is
+    written only when a requested non-sensitive value differs from the live value,
+    or a sensitive property is requested, because NiFi reads sensitive values back
+    masked and they cannot be compared. A write sends all requested properties;
+    properties not passed are never sent, so they keep their live values. An
+    existing provider of another type raises and is left unchanged; the bundle of
+    an existing provider is not checked. A key absent from the provider's
+    descriptors raises unless allow_dynamic is set.
+
+    Args:
+        name (str): Exact provider name.
+        provider_type (str): Full provider class name, used when creating.
+        properties (dict): Optional property names and values.
+        bundle (BundleDTO or dict): Optional bundle, used when creating.
+        allow_dynamic (bool): Allow property names the provider type does not
+            define, creating them as dynamic properties. Defaults to False, so an
+            unknown name raises.
+
+    Returns:
+        ParameterProviderEntity: The created, updated or unchanged provider.
+
+    Raises:
+        ValueError: Several providers have the name, an existing provider has another
+            type, a property name is unknown and allow_dynamic is False, or NiFi
+            rejects the create.
+        ApiException: NiFi rejects the property update.
+    """
+    live = get_parameter_provider(name, greedy=False)
+    if live is None:
+        # Create bare, then set properties through the validating update, as
+        # ensure_management_controller does, so a misspelt key raises on first run.
+        live = create_parameter_provider(name, provider_type, bundle=bundle)
+        if not properties:
+            return live
+        return update_parameter_provider(live, properties, allow_dynamic=allow_dynamic)
+    if isinstance(live, list):
+        raise ValueError(
+            "Found {0} parameter providers named {1}; expected one".format(len(live), name)
+        )
+    if live.component.type != provider_type:
+        raise ValueError(
+            "Parameter provider {0} has type {1}, not {2}".format(
+                name, live.component.type, provider_type
+            )
+        )
+    if nipyapi.utils.needs_property_write(live.component, properties):
+        return update_parameter_provider(live, properties, allow_dynamic=allow_dynamic)
+    return live
+
+
 def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     provider, properties, greedy=True, identifier_type="auto", allow_dynamic=False, refresh=True
 ):
@@ -120,9 +222,14 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
 
     Args:
         provider (ParameterProviderEntity or str): Provider entity, ID, or name.
-        properties (dict): Property names and values; None clears a property.
+        properties (dict): Property names and values. A property sent as None
+            is removed only if it is not required; NiFi ignores None for a
+            required property.
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name".
+        detach_inheritors (bool): With delete_contexts, first remove the provided
+            contexts from the inheritance of every other context. A provided
+            context bound to a process group is still refused (default: False).
         allow_dynamic (bool): Allow keys absent from static property descriptors.
         refresh (bool): Refresh the provider before updating. Defaults to True.
 
@@ -132,6 +239,7 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
     Raises:
         ValueError: If lookup is ambiguous or a property name is unknown.
         TypeError: If properties is not a dictionary.
+        ApiException: If NiFi rejects the update.
     """
     if not isinstance(properties, dict):
         raise TypeError("properties must be a dictionary")
@@ -161,6 +269,145 @@ def update_parameter_provider(  # pylint: disable=too-many-arguments,too-many-po
             revision=live.revision,
             component=component,
         ),
+    )
+
+
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def delete_parameter_provider(
+    provider, delete_contexts=False, greedy=False, identifier_type="auto", detach_inheritors=False
+):
+    """Delete a parameter provider, optionally with the contexts it provides.
+
+    Unlike the module's lookups, greedy defaults to False: this is a destructive
+    call, so a name must match exactly. IDs and entities are unaffected.
+
+    NiFi refuses to delete a provider while contexts it provides exist. With
+    delete_contexts=True those contexts are deleted first, inheritors first, but
+    only when nothing outside them uses them; otherwise nothing is deleted. NiFi
+    would silently unbind a process group from a deleted context, so a bound
+    context is refused here too. Tear down in this order: delete the flow process
+    groups, delete or unbind the flows' own contexts, remove the provided contexts
+    from any remaining inheritance (such as a root context), then delete the
+    provider.
+
+    Args:
+        provider (ParameterProviderEntity or str): Provider entity, ID, or name.
+        delete_contexts (bool): Also delete the contexts the provider provides.
+        greedy (bool): Allow partial name matching.
+        identifier_type (str): "auto", "id", or "name".
+
+    Returns:
+        ParameterProviderEntity: The deleted provider.
+
+    Raises:
+        ValueError: Lookup fails, a provided context is still inherited or bound,
+            or NiFi rejects the provider delete (for example contexts still exist).
+        ApiException: NiFi rejects a context delete. Contexts deleted before it
+            stay deleted, and the provider is kept.
+    """
+    live = nipyapi.utils.resolve_entity(
+        provider,
+        get_parameter_provider,
+        nipyapi.nifi.ParameterProviderEntity,
+        strict=True,
+        greedy=greedy,
+        identifier_type=identifier_type,
+    )
+    live = get_parameter_provider(live.id, identifier_type="id")
+    if delete_contexts:
+        own_ids = {ref.id for ref in live.component.referencing_parameter_contexts or []}
+        all_contexts = list_all_parameter_contexts()
+        if detach_inheritors:
+            for other in all_contexts:
+                inherited = [
+                    ref.id
+                    for ref in other.component.inherited_parameter_contexts or []
+                    if ref.id in own_ids
+                ]
+                if other.id not in own_ids and inherited:
+                    log.info(
+                        "Removing %s from the inheritance of %s", inherited, other.component.name
+                    )
+                    set_inherited_parameter_contexts(
+                        other, inherited, mode="remove", identifier_type="id"
+                    )
+            all_contexts = list_all_parameter_contexts()
+        contexts = [ctx for ctx in all_contexts if ctx.id in own_ids]
+        in_use = []
+        for ctx in contexts:
+            # The provider's own contexts may inherit each other; they are deleted together.
+            users = [
+                other.component.name
+                for other in all_contexts
+                if other.id not in own_ids
+                and any(
+                    ref.id == ctx.id for ref in other.component.inherited_parameter_contexts or []
+                )
+            ] + [
+                (pg.component.name if pg.component else None) or pg.id
+                for pg in ctx.component.bound_process_groups or []
+            ]
+            if users:
+                in_use.append("{0} (used by {1})".format(ctx.component.name, ", ".join(users)))
+        if in_use:
+            raise ValueError(
+                "Provider {0} has contexts still in use: {1}".format(
+                    live.component.name, "; ".join(in_use)
+                )
+            )
+        for ctx in _order_for_deletion(contexts):
+            delete_parameter_context(ctx)
+        live = get_parameter_provider(live.id, identifier_type="id")
+    with nipyapi.utils.rest_exceptions():
+        return nipyapi.nifi.ParameterProvidersApi().remove_parameter_provider(
+            live.id, version=live.revision.version
+        )
+
+
+def verify_parameter_provider(provider, properties=None, greedy=True, identifier_type="auto"):
+    """Verify a parameter provider's configuration.
+
+    Verification validates the properties and then runs the provider type's own
+    verification steps, which may contact external systems. NiFi overlays the
+    given properties on the live configuration, so pass only the overrides to
+    test. Read each step's outcome: the request's failure_reason stays None when
+    steps fail.
+
+    Args:
+        provider (ParameterProviderEntity or str): Provider entity, ID, or name.
+        properties (dict): Optional property overrides to verify.
+        greedy (bool): Allow partial name matching.
+        identifier_type (str): "auto", "id", or "name".
+
+    Returns:
+        list[ConfigVerificationResultDTO]: Verification results. Each has
+        verification_step_name, outcome ("SUCCESSFUL"/"FAILED"/"SKIPPED"),
+        and explanation.
+
+    Raises:
+        ValueError: Lookup fails, or the request fails or times out.
+    """
+    live = nipyapi.utils.resolve_entity(
+        provider,
+        get_parameter_provider,
+        nipyapi.nifi.ParameterProviderEntity,
+        strict=True,
+        greedy=greedy,
+        identifier_type=identifier_type,
+    )
+    body = nipyapi.nifi.VerifyConfigRequestEntity(
+        request=nipyapi.nifi.VerifyConfigRequestDTO(
+            component_id=live.id,
+            properties=properties or {},
+        )
+    )
+    api = nipyapi.nifi.ParameterProvidersApi()
+    return nipyapi.canvas._run_verification_request(  # pylint: disable=protected-access
+        live.id,
+        body,
+        api.submit_config_verification_request1,
+        api.get_verification_request1,
+        api.delete_verification_request1,
     )
 
 
@@ -534,6 +781,24 @@ def create_parameter_context(name, description=None, parameters=None, inherited_
     return out
 
 
+def ensure_parameter_context(name, description=None):
+    """Get or create a parameter context by exact name.
+
+    NiFi refuses a second context with a name already in use, so the name
+    identifies one context. An existing context is returned unchanged, so
+    description only applies when the context is created.
+
+    Args:
+        name (str): Exact context name.
+        description (str): Optional description, used when creating.
+
+    Returns:
+        ParameterContextEntity: The existing or created context.
+    """
+    live = get_parameter_context(name, identifier_type="name", greedy=False)
+    return live or create_parameter_context(name, description=description)
+
+
 def update_parameter_context(context):
     """
     Update an already existing Parameter Context.
@@ -594,8 +859,8 @@ def _submit_parameter_context_update(context, component):
 
 
 def _inherited_context_references(context, inherited, mode, greedy, identifier_type):
-    if mode not in ("prepend", "replace"):
-        raise ValueError("mode must be prepend or replace")
+    if mode not in ("prepend", "replace", "append", "remove"):
+        raise ValueError("mode must be prepend, replace, append or remove")
     if not isinstance(inherited, (list, tuple)):
         raise TypeError("inherited must be a list of contexts, IDs, or names")
     resolved = [
@@ -609,8 +874,14 @@ def _inherited_context_references(context, inherited, mode, greedy, identifier_t
         )
         for item in inherited
     ]
+    current = context.component.inherited_parameter_contexts or []
     if mode == "prepend":
-        resolved += context.component.inherited_parameter_contexts or []
+        resolved += current
+    elif mode == "append":
+        resolved = current + resolved
+    elif mode == "remove":
+        removed = {item.id for item in resolved}
+        resolved = [item for item in current if item.id not in removed]
     references = []
     seen = set()
     for item in resolved:
@@ -629,29 +900,46 @@ def _inherited_context_references(context, inherited, mode, greedy, identifier_t
     return references
 
 
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def set_inherited_parameter_contexts(
-    context, inherited, mode="prepend", greedy=True, identifier_type="auto"
+    context,
+    inherited,
+    mode="prepend",
+    greedy=True,
+    identifier_type="auto",
+    skip_unchanged=False,
 ):
-    """Prepend or replace inherited contexts without changing local parameters.
+    """Prepend, replace, append or remove inherited contexts without changing local parameters.
 
     The target is always re-read, so the update is built from its current
     inheritance rather than from a supplied entity.
+
+    Precedence: a context's own parameters win, then inherited contexts in
+    order, so the earliest inherited context wins a name conflict.
 
     Args:
         context (ParameterContextEntity or str): Target context, ID, or name.
         inherited (list): Context entities, IDs, or names in precedence order.
         mode (str): "prepend" puts the listed contexts first, in the given order, including
             any already inherited, and keeps the others after them; "replace" removes
-            the others.
+            the others; "append" keeps the current order and adds the listed
+            contexts not already inherited at the end, in the given order;
+            "remove" drops the listed contexts, keeps the rest in order, and
+            skips listed contexts that are not inherited.
         greedy (bool): Allow partial name matching.
         identifier_type (str): "auto", "id", or "name" for string identifiers.
+        skip_unchanged (bool): If True, and the resulting inheritance is the
+            current one (same contexts, same order), return None without
+            submitting an update. An update request stops and restarts the
+            components that use the context (default: False, always submit).
 
     Returns:
-        ParameterContextUpdateRequestDTO: Completed update and affected components.
+        ParameterContextUpdateRequestDTO: Completed update and affected components,
+        or None when skip_unchanged and nothing would change.
 
     Raises:
         ValueError: Invalid mode, missing/ambiguous context, or failed update.
-        ApiException: NiFi rejects the update, including inheritance conflicts (409).
+        ApiException: NiFi rejects the update, including inheritance conflicts.
     """
     live = nipyapi.utils.resolve_entity(
         context,
@@ -663,6 +951,10 @@ def set_inherited_parameter_contexts(
     )
     live = get_parameter_context(live.id, identifier_type="id")
     references = _inherited_context_references(live, inherited, mode, greedy, identifier_type)
+    current = [ref.id for ref in live.component.inherited_parameter_contexts or []]
+    if skip_unchanged and [ref.id for ref in references] == current:
+        log.debug("Inheritance of %s unchanged; not updating", live.component.name)
+        return None
     return _submit_parameter_context_update(
         live,
         ParameterContextDTO(
@@ -1148,7 +1440,8 @@ def get_parameter_context_hierarchy(context_id, include_bindings=False, include_
             - name: Context name
             - parameters: List of parameter info dicts (if include_parameters=True)
                 Each parameter dict contains: name, description, sensitive, value,
-                has_asset, asset_name
+                has_asset, asset_name, asset_id, provided (supplied by a parameter
+                provider, so NiFi does not let users set it)
             - inherited: List of child hierarchy dicts (recursive)
             - bound_process_groups: List of {id, name} dicts (if include_bindings=True)
 
@@ -1192,6 +1485,8 @@ def get_parameter_context_hierarchy(context_id, include_bindings=False, include_
                     "value": None if param.sensitive else param.value,
                     "has_asset": bool(assets),
                     "asset_name": assets[0].name if assets else None,
+                    "asset_id": assets[0].id if assets else None,
+                    "provided": param.provided or False,
                 }
             )
 
@@ -1220,7 +1515,9 @@ def get_parameter_ownership_map(context_id):
 
     Traverses the inheritance hierarchy and returns information about
     where each parameter is defined (its "owner"), including metadata
-    needed for safe updates.
+    needed for safe updates. When a name is defined in several contexts,
+    the owner is the one NiFi resolves the value from: the context itself,
+    then its inherited contexts in order.
 
     Args:
         context_id (str): The ID of the root parameter context
@@ -1228,7 +1525,7 @@ def get_parameter_ownership_map(context_id):
     Returns:
         dict mapping parameter names to ownership info dicts. Each ownership
         dict has: context_id, context_name, description, sensitive, has_asset,
-        asset_name, and current_value (None if sensitive).
+        asset_name, asset_id, provided, and current_value (None if sensitive).
 
     Example::
 
@@ -1242,6 +1539,8 @@ def get_parameter_ownership_map(context_id):
 
     def _traverse(h):
         for param in h["parameters"]:
+            if param["name"] in ownership_map:
+                continue
             ownership_map[param["name"]] = {
                 "context_id": h["id"],
                 "context_name": h["name"],
@@ -1249,6 +1548,8 @@ def get_parameter_ownership_map(context_id):
                 "sensitive": param["sensitive"],
                 "has_asset": param["has_asset"],
                 "asset_name": param["asset_name"],
+                "asset_id": param["asset_id"],
+                "provided": param["provided"],
                 "current_value": param["value"],
             }
         for child in h["inherited"]:
@@ -1406,6 +1707,33 @@ def upload_asset(context_id, file_path=None, file_bytes=None, filename=None):
         "name": result.asset.name,
         "digest": result.asset.digest,
     }
+
+
+def ensure_asset(context_id, filename, file_bytes):
+    """
+    Get or upload an asset in a parameter context, by name and content.
+
+    An asset with the same name and the same content (NiFi's digest is the
+    SHA-256 of the content) is returned as it is. Otherwise the content is
+    uploaded; under a name already in the context, NiFi replaces that asset's
+    content, keeps its ID, and restarts the components that reference it.
+
+    Args:
+        context_id (str): Parameter context ID.
+        filename (str): Asset name.
+        file_bytes (bytes): Asset content.
+
+    Returns:
+        dict: The asset's ``id``, ``name`` and ``digest``, and ``uploaded``,
+        True when this call uploaded the content.
+    """
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    for asset in list_assets(context_id):
+        if asset["name"] == filename and not asset["missing_content"] and asset["digest"] == digest:
+            log.debug("Asset '%s' with this content already in context %s", filename, context_id)
+            return {"id": asset["id"], "name": asset["name"], "digest": digest, "uploaded": False}
+    asset = upload_asset(context_id, file_bytes=file_bytes, filename=filename)
+    return {**asset, "uploaded": True}
 
 
 def delete_asset(context_id, asset_id):

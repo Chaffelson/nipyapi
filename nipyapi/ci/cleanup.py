@@ -138,7 +138,9 @@ def cleanup(
     if disable_controllers:
         log.debug("Disabling controller services...")
         try:
-            nipyapi.canvas.schedule_all_controllers(process_group_id, scheduled=False)
+            nipyapi.canvas.schedule_all_controllers(
+                process_group_id, scheduled=False, include_ancestors=False
+            )
             log.info("Disabled controller services in: %s", pg_name)
         except Exception as e:
             log.warning("Could not disable all controllers: %s", e)
@@ -231,7 +233,7 @@ def _unused_candidates(candidates):
     orphaned = nipyapi.parameters.list_orphaned_contexts()
     unused = {ctx.id for ctx in orphaned if ctx.id in candidates}
     # NiFi reports a context inherited by a bound context as bound, so only an orphaned
-    # context being kept can still inherit a candidate (deleting it would return 409).
+    # context being kept can still inherit a candidate (NiFi would refuse the delete).
     changed = True
     while changed:
         changed = False
