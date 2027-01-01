@@ -1403,13 +1403,13 @@ def test_asset_for_provided_parameter_is_refused_before_upload(fix_param_provide
     driver = tmp_path / "driver.jar"
     driver.write_bytes(b"driver")
 
-    with pytest.raises(ValueError, match="provided by parameter provider"):
+    with pytest.raises(ValueError, match="supplied by a parameter provider"):
         ci.upload_asset(context_id=target.id, file_path=str(driver), param_name="HOME")
     result = ci.apply_parameters(
         context_id=target.id, assets=[{"parameter": "HOME", "file_path": str(driver)}]
     )
 
-    assert "provided by parameter provider" in result["errors"]
+    assert "supplied by a parameter provider" in result["errors"]
     assert result["assets"] == []
     assert nipyapi.parameters.list_assets(applied.context.id) == []
 
@@ -1449,7 +1449,7 @@ def test_upload_asset_download_size_limit(fix_context):
     response.iter_content.return_value = [b"x" * 6, b"x" * 6]
     response.__enter__.return_value = response
     with patch.object(nipyapi.config, "asset_download_max_bytes", 10), patch(
-        "nipyapi.ci._parameter_plan.requests.get", return_value=response
+        "nipyapi.utils.requests.get", return_value=response
     ) as get:
         with pytest.raises(ValueError, match="exceeds the 10-byte limit"):
             ci.upload_asset(context_id=ctx.id, url="https://example.invalid/big.jar")
@@ -1468,11 +1468,11 @@ def test_upload_asset_download_errors_hide_url(fix_context, caplog):
     failed = MagicMock(ok=False, status_code=403)
     failed.__enter__.return_value = failed
     caplog.set_level(logging.DEBUG)
-    with patch("nipyapi.ci._parameter_plan.requests.get", return_value=failed):
+    with patch("nipyapi.utils.requests.get", return_value=failed):
         with pytest.raises(ValueError, match="'drv.jar': HTTP 403") as denied:
             ci.upload_asset(context_id=ctx.id, url=url)
     with patch(
-        "nipyapi.ci._parameter_plan.requests.get",
+        "nipyapi.utils.requests.get",
         side_effect=requests.ConnectionError(f"cannot reach {url}"),
     ):
         with pytest.raises(ValueError, match="'drv.jar': ConnectionError") as unreachable:

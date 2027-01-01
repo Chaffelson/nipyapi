@@ -1,185 +1,33 @@
 """
-Shared parameter and asset steps for the ci parameter functions.
+Parameter planning shared by the ci parameter functions.
 
 Private to ``nipyapi.ci``: plans and applies parameter writes across an
-inheritance hierarchy, and fetches, reuses or uploads assets.
+inheritance hierarchy.
 """
 
-import hashlib
 import logging
-import os
-import urllib.parse
-
-import requests
 
 import nipyapi
 
 log = logging.getLogger(__name__)
 
 
-def provided_by(context_id):
-    """
-    Return the name of the parameter provider a context's parameters come from, or None.
-
-    NiFi refuses user-set parameters, including asset bindings, in a provided
-    context, so an asset bound there would be uploaded and then left unbound.
-
-    Args:
-        context_id (str): Parameter context ID.
-
-    Returns:
-        str or None: The provider's name or ID, or None if the context is not provided.
-    """
-    ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-    config = ctx.component.parameter_provider_configuration
-    if not config or not config.component:
-        return None
-    return config.component.parameter_provider_name or config.component.parameter_provider_id
-
-
-def resolve_context(process_group_id=None, context_id=None):
-    """
-    Return the parameter context given directly or bound to a process group.
-
-    Args:
-        process_group_id (str): Process group whose bound context is used.
-        context_id (str): Parameter context ID; takes precedence.
-
-    Returns:
-        ParameterContextEntity: The context.
-
-    Raises:
-        ValueError: The process group or context is not found, or the process
-            group has no parameter context.
-    """
-    if context_id is None:
-        log.info("Finding parameter context from process group %s", process_group_id)
-        pg = nipyapi.canvas.get_process_group(process_group_id, identifier_type="id")
-        if pg is None:
-            raise ValueError(f"Process group not found: {process_group_id}")
-        if not pg.component.parameter_context:
-            raise ValueError(f"Process group '{pg.component.name}' has no parameter context")
-        context_id = pg.component.parameter_context.id
-    ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-    if ctx is None:
-        raise ValueError(f"Parameter context not found: {context_id}")
-    return ctx
-
-
-def read_asset(file_path=None, url=None, filename=None):
-    """
-    Read an asset's content from a local file or an http(s) URL.
-
-    URL downloads are bounded by ``nipyapi.config.long_max_wait`` and
-    ``nipyapi.config.asset_download_max_bytes``. Logs and errors name the
-    file, not the URL, which can carry credentials.
-
-    Args:
-        file_path (str): Local file to read.
-        url (str): URL to download, used when file_path is not given.
-        filename (str): Asset name; defaults to the basename of the path or URL.
-
-    Returns:
-        tuple: (filename, file_bytes)
-
-    Raises:
-        ValueError: The file is not found, or the download fails or breaks
-            the limits.
-    """
-    if file_path and not os.path.exists(file_path):
-        raise ValueError(f"File not found: {file_path}")
-
-    if filename is None:
-        if url:
-            filename = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
-        else:
-            filename = os.path.basename(file_path)
-
-    if url:
-        # Asset URLs can carry credentials or tokens, so logs and errors name the file only
-        if urllib.parse.urlparse(url).scheme.lower() not in ("http", "https"):
-            raise ValueError("Asset URL must use http or https")
-        log.info("Downloading '%s'", filename)
-        limit = nipyapi.config.asset_download_max_bytes
-        too_large = f"Asset download exceeds the {limit}-byte limit"
-        try:
-            with requests.get(url, stream=True, timeout=nipyapi.config.long_max_wait) as response:
-                if not response.ok:
-                    raise ValueError(
-                        f"Failed to download '{filename}': HTTP {response.status_code}"
-                    )
-                if int(response.headers.get("Content-Length") or 0) > limit:
-                    raise ValueError(too_large)
-                data = bytearray()
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise ValueError(too_large)
-        except requests.RequestException as e:
-            raise ValueError(f"Failed to download '{filename}': {type(e).__name__}") from None
-        return filename, bytes(data)
-
-    log.info("Reading from file: %s", file_path)
-    with open(file_path, "rb") as f:
-        return filename, f.read()
-
-
-def ensure_asset(context_id, filename, file_bytes, dry_run=False):
-    """
-    Return the context's asset with this name and content, uploading it if absent.
-
-    An asset with the same name and the same SHA-256 digest is reused.
-    Otherwise the content is uploaded; under a name already in the context,
-    NiFi replaces that asset's content and keeps its ID.
-
-    Args:
-        context_id (str): Parameter context to hold the asset.
-        filename (str): Asset name.
-        file_bytes (bytes): Asset content.
-        dry_run (bool): If True, upload nothing; an asset that would be
-            uploaded is returned with the ID NiFi would keep, or None when
-            the name is new.
-
-    Returns:
-        tuple: (asset dict, uploaded) where uploaded says whether the content
-        was, or with dry_run would be, uploaded.
-    """
-    # NiFi's asset digest is the SHA-256 of its content
-    digest = hashlib.sha256(file_bytes).hexdigest()
-    assets = nipyapi.parameters.list_assets(context_id)
-    existing = next(
-        (
-            a
-            for a in assets
-            if a["name"] == filename and not a["missing_content"] and a["digest"] == digest
-        ),
-        None,
-    )
-    if existing:
-        log.info(
-            "Asset '%s' with this content already in context %s; skipping upload",
-            filename,
-            context_id,
+def target_context(process_group_id=None, context_id=None):
+    """Return the parameter context given as context_id, or bound to process_group_id."""
+    if context_id:
+        ctx = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
+        if ctx is None:
+            raise ValueError(f"Parameter context not found: {context_id}")
+        return ctx
+    try:
+        ctx = nipyapi.parameters.get_process_group_parameter_context(
+            process_group_id, identifier_type="id"
         )
-        return existing, False
-    if dry_run:
-        same_name = next((a for a in assets if a["name"] == filename), None)
-        return {
-            "id": same_name["id"] if same_name else None,
-            "name": filename,
-            "digest": digest,
-        }, True
-    log.info(
-        "Uploading asset '%s' (%d bytes) to context %s",
-        filename,
-        len(file_bytes),
-        context_id,
-    )
-    asset = nipyapi.parameters.upload_asset(
-        context_id=context_id, file_bytes=file_bytes, filename=filename
-    )
-    log.info("Uploaded asset: %s (%s)", asset["name"], asset["id"])
-    return asset, True
+    except ValueError:
+        raise ValueError(f"Process group not found: {process_group_id}") from None
+    if ctx is None:
+        raise ValueError(f"Process group {process_group_id} has no parameter context")
+    return ctx
 
 
 def _asset_reference(name, entry):

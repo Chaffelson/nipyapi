@@ -4,6 +4,7 @@
 For Managing NiFi Parameter Contexts
 """
 
+import hashlib
 import logging
 
 import nipyapi
@@ -57,6 +58,7 @@ __all__ = [
     # Asset functions
     "list_assets",
     "upload_asset",
+    "ensure_asset",
     "delete_asset",
     "prepare_parameter_with_asset",
 ]
@@ -1438,7 +1440,8 @@ def get_parameter_context_hierarchy(context_id, include_bindings=False, include_
             - name: Context name
             - parameters: List of parameter info dicts (if include_parameters=True)
                 Each parameter dict contains: name, description, sensitive, value,
-                has_asset, asset_name, asset_id
+                has_asset, asset_name, asset_id, provided (supplied by a parameter
+                provider, so NiFi does not let users set it)
             - inherited: List of child hierarchy dicts (recursive)
             - bound_process_groups: List of {id, name} dicts (if include_bindings=True)
 
@@ -1483,6 +1486,7 @@ def get_parameter_context_hierarchy(context_id, include_bindings=False, include_
                     "has_asset": bool(assets),
                     "asset_name": assets[0].name if assets else None,
                     "asset_id": assets[0].id if assets else None,
+                    "provided": param.provided or False,
                 }
             )
 
@@ -1521,7 +1525,7 @@ def get_parameter_ownership_map(context_id):
     Returns:
         dict mapping parameter names to ownership info dicts. Each ownership
         dict has: context_id, context_name, description, sensitive, has_asset,
-        asset_name, asset_id, and current_value (None if sensitive).
+        asset_name, asset_id, provided, and current_value (None if sensitive).
 
     Example::
 
@@ -1545,6 +1549,7 @@ def get_parameter_ownership_map(context_id):
                 "has_asset": param["has_asset"],
                 "asset_name": param["asset_name"],
                 "asset_id": param["asset_id"],
+                "provided": param["provided"],
                 "current_value": param["value"],
             }
         for child in h["inherited"]:
@@ -1702,6 +1707,33 @@ def upload_asset(context_id, file_path=None, file_bytes=None, filename=None):
         "name": result.asset.name,
         "digest": result.asset.digest,
     }
+
+
+def ensure_asset(context_id, filename, file_bytes):
+    """
+    Get or upload an asset in a parameter context, by name and content.
+
+    An asset with the same name and the same content (NiFi's digest is the
+    SHA-256 of the content) is returned as it is. Otherwise the content is
+    uploaded; under a name already in the context, NiFi replaces that asset's
+    content, keeps its ID, and restarts the components that reference it.
+
+    Args:
+        context_id (str): Parameter context ID.
+        filename (str): Asset name.
+        file_bytes (bytes): Asset content.
+
+    Returns:
+        dict: The asset's ``id``, ``name`` and ``digest``, and ``uploaded``,
+        True when this call uploaded the content.
+    """
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    for asset in list_assets(context_id):
+        if asset["name"] == filename and not asset["missing_content"] and asset["digest"] == digest:
+            log.debug("Asset '%s' with this content already in context %s", filename, context_id)
+            return {"id": asset["id"], "name": asset["name"], "digest": digest, "uploaded": False}
+    asset = upload_asset(context_id, file_bytes=file_bytes, filename=filename)
+    return {**asset, "uploaded": True}
 
 
 def delete_asset(context_id, asset_id):

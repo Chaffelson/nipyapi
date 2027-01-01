@@ -1,22 +1,33 @@
 """Bring a parameter context and its inheritance to a declared state."""
 
+import hashlib
 import logging
 import os
+import urllib.parse
 from typing import Any, Dict, List, Optional, Union
 
 import nipyapi
 from nipyapi.nifi import ParameterContextEntity
 
-from ._parameter_plan import (
-    apply_changes,
-    ensure_asset,
-    plan_changes,
-    provided_by,
-    read_asset,
-    resolve_context,
-)
+from ._parameter_plan import apply_changes, plan_changes, target_context
 
 log = logging.getLogger(__name__)
+
+
+def _asset_if_uploaded(context_id, filename, file_bytes):
+    """Dry run of parameters.ensure_asset: what it would return, without uploading."""
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    same_name = next(
+        (a for a in nipyapi.parameters.list_assets(context_id) if a["name"] == filename), None
+    )
+    reused = same_name and not same_name["missing_content"] and same_name["digest"] == digest
+    # Under a name already in the context, an upload keeps that asset's ID
+    return {
+        "id": same_name["id"] if same_name else None,
+        "name": filename,
+        "digest": digest,
+        "uploaded": not reused,
+    }
 
 
 def _asset_specs(assets, parameters, overrides):
@@ -145,7 +156,7 @@ def apply_parameters(
     inherited_contexts = inherited_contexts or []
     specs = _asset_specs(assets, parameters, overrides)
 
-    ctx = resolve_context(process_group_id, context_id)
+    ctx = target_context(process_group_id, context_id)
     log.info("Applying parameters to %s (dry_run=%s)", ctx.component.name, dry_run)
 
     # 1. Inherited contexts: unknown names or IDs raise before anything is written
@@ -182,19 +193,26 @@ def apply_parameters(
         for param, *_ in specs
         if param not in ownership
     ]
-    for param in {p for p, *_ in specs if p in ownership}:
-        provider = provided_by(ownership[param]["context_id"])
-        if provider:
-            undefined.append(
-                f"Asset parameter '{param}' is provided by parameter provider '{provider}' "
-                f"in context {ownership[param]['context_name']}; it cannot be bound to an asset"
-            )
+    for param in {p for p, *_ in specs if p in ownership and ownership[p]["provided"]}:
+        undefined.append(
+            f"Asset parameter '{param}' is supplied by a parameter provider in context "
+            f"{ownership[param]['context_name']}; it cannot be bound to an asset"
+        )
     asset_results = []
     for param, file_path, url, name in [] if undefined else specs:
         owner = ownership[param]
         asset_ctx = (owner["context_id"], owner["context_name"])
-        filename, file_bytes = read_asset(file_path, url, name)
-        asset, uploaded = ensure_asset(asset_ctx[0], filename, file_bytes, dry_run=dry_run)
+        filename = name or (
+            urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
+            if url
+            else os.path.basename(file_path)
+        )
+        file_bytes = nipyapi.utils.read_bytes(file_path=file_path, url=url)
+        if dry_run:
+            asset = _asset_if_uploaded(asset_ctx[0], filename, file_bytes)
+        else:
+            asset = nipyapi.parameters.ensure_asset(asset_ctx[0], filename, file_bytes)
+        uploaded = asset["uploaded"]
         asset_results.append(
             {
                 "parameter": param,

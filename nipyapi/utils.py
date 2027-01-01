@@ -11,6 +11,7 @@ import operator
 import os
 import re
 import time
+import urllib.parse
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ __all__ = [
     "load",
     "fs_read",
     "fs_write",
+    "read_bytes",
     "filter_obj",
     "is_uuid",
     "resolve_entity",
@@ -413,6 +415,55 @@ def fs_read(file_path):
             return f.read()
     except IOError as e:
         raise e
+
+
+def read_bytes(file_path=None, url=None):
+    """
+    Return the bytes of a local file, or of an http or https download.
+
+    Downloads wait up to ``config.long_max_wait`` and are limited to
+    ``config.asset_download_max_bytes``. A URL can carry credentials, so
+    errors name only the last part of its path and, for a refused download,
+    the HTTP status.
+
+    Args:
+        file_path (str): Local file to read.
+        url (str): http or https URL to download; used when file_path is not given.
+
+    Returns:
+        bytes: The content.
+
+    Raises:
+        ValueError: Neither or both sources are given, the file is not found,
+            the URL is not http or https, or the download fails or is too large.
+    """
+    if bool(file_path) == bool(url):
+        raise ValueError("Give exactly one of file_path or url")
+    if file_path:
+        if not os.path.exists(file_path):
+            raise ValueError(f"File not found: {file_path}")
+        with open(file_path, "rb") as f:
+            return f.read()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("URL must use http or https")
+    name = parsed.path.rsplit("/", 1)[-1]
+    limit = nipyapi.config.asset_download_max_bytes
+    too_large = f"Download of '{name}' exceeds the {limit}-byte limit"
+    try:
+        with requests.get(url, stream=True, timeout=nipyapi.config.long_max_wait) as response:
+            if not response.ok:
+                raise ValueError(f"Failed to download '{name}': HTTP {response.status_code}")
+            if int(response.headers.get("Content-Length") or 0) > limit:
+                raise ValueError(too_large)
+            data = bytearray()
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ValueError(too_large)
+    except requests.RequestException as e:
+        raise ValueError(f"Failed to download '{name}': {type(e).__name__}") from None
+    return bytes(data)
 
 
 def filter_obj(obj, value, key, greedy=True):

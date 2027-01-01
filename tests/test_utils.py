@@ -121,6 +121,48 @@ def test_fs_read(tmpdir):
         _ = utils.fs_read(file_path='/dev/AlmostCertainlyNotAValidReadDevice')
 
 
+def test_read_bytes(tmpdir):
+    """Local files are read as bytes; bad arguments and non-http URLs are refused."""
+    test_file = tmpdir.join("drv.jar")
+    test_file.write_binary(b"\x00\x01jar")
+    assert utils.read_bytes(file_path=str(test_file)) == b"\x00\x01jar"
+
+    with pytest.raises(ValueError, match="File not found"):
+        utils.read_bytes(file_path=str(tmpdir.join("missing.jar")))
+    with pytest.raises(ValueError, match="exactly one"):
+        utils.read_bytes()
+    with pytest.raises(ValueError, match="exactly one"):
+        utils.read_bytes(file_path=str(test_file), url="https://example.invalid/a.jar")
+    with pytest.raises(ValueError, match="must use http or https"):
+        utils.read_bytes(url="file:///etc/passwd")
+
+
+def test_read_bytes_download():
+    """Downloads return their bytes, are size-limited, and errors hide the URL."""
+    from unittest.mock import MagicMock
+
+    import requests
+
+    url = "https://user:secret@example.invalid/drv.jar?token=hidden"
+    ok = MagicMock(ok=True, headers={})
+    ok.iter_content.return_value = [b"ab", b"cd"]
+    ok.__enter__.return_value = ok
+    with patch("nipyapi.utils.requests.get", return_value=ok) as get:
+        assert utils.read_bytes(url=url) == b"abcd"
+    assert get.call_args.kwargs["timeout"] == config.long_max_wait
+
+    with patch.object(config, "asset_download_max_bytes", 3), patch(
+        "nipyapi.utils.requests.get", return_value=ok
+    ):
+        with pytest.raises(ValueError, match="'drv.jar' exceeds the 3-byte limit"):
+            utils.read_bytes(url=url)
+
+    with patch("nipyapi.utils.requests.get", side_effect=requests.ConnectionError(url)):
+        with pytest.raises(ValueError, match="'drv.jar': ConnectionError") as err:
+            utils.read_bytes(url=url)
+    assert "secret" not in str(err.value) and "hidden" not in str(err.value)
+
+
 def test_filter_obj(fix_pg):
     f_pg = fix_pg.generate()
     t_1 = ['pie']

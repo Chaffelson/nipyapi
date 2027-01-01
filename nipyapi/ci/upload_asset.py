@@ -2,18 +2,12 @@
 
 import logging
 import os
+import urllib.parse
 from typing import Optional
 
 import nipyapi
 
-from ._parameter_plan import (
-    apply_changes,
-    ensure_asset,
-    plan_changes,
-    provided_by,
-    read_asset,
-    resolve_context,
-)
+from ._parameter_plan import apply_changes, plan_changes, target_context
 
 log = logging.getLogger(__name__)
 
@@ -106,7 +100,7 @@ def upload_asset(
             + "(or set NIFI_ASSET_FILE_PATH or NIFI_ASSET_URL)"
         )
 
-    ctx = resolve_context(process_group_id, context_id)
+    ctx = target_context(process_group_id, context_id)
     if file_path and not os.path.exists(file_path):
         raise ValueError(f"File not found: {file_path}")
 
@@ -117,16 +111,22 @@ def upload_asset(
         owner = nipyapi.parameters.get_parameter_ownership_map(ctx.id).get(param_name)
         if owner:
             asset_context_id, asset_context_name = owner["context_id"], owner["context_name"]
-            provider = provided_by(asset_context_id)
-            if provider:
+            if owner["provided"]:
                 raise ValueError(
-                    f"Parameter '{param_name}' is provided by parameter provider '{provider}' "
+                    f"Parameter '{param_name}' is supplied by a parameter provider "
                     f"in context {asset_context_name}; it cannot be bound to an asset"
                 )
     log.info("Using parameter context: %s (%s)", asset_context_name, asset_context_id)
 
-    filename, file_bytes = read_asset(file_path, url, filename)
-    asset, uploaded = ensure_asset(asset_context_id, filename, file_bytes)
+    if filename is None:
+        filename = (
+            urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
+            if url
+            else os.path.basename(file_path)
+        )
+    file_bytes = nipyapi.utils.read_bytes(file_path=file_path, url=url)
+    asset = nipyapi.parameters.ensure_asset(asset_context_id, filename, file_bytes)
+    uploaded = asset["uploaded"]
 
     result = {
         "asset_id": asset["id"],

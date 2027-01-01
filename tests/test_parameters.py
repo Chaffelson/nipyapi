@@ -1093,6 +1093,32 @@ def test_upload_asset_from_bytes(fix_context):
     parameters.delete_asset(context_id=c1.id, asset_id=result["id"])
 
 
+def test_ensure_asset(fix_context):
+    """Same name and content is reused; new content replaces under the same ID."""
+    c1 = fix_context.generate()
+
+    first = parameters.ensure_asset(c1.id, "drv.jar", b"one")
+    assert first["uploaded"] is True
+    again = parameters.ensure_asset(c1.id, "drv.jar", b"one")
+    assert again == {**first, "uploaded": False}
+    changed = parameters.ensure_asset(c1.id, "drv.jar", b"two")
+    assert changed["uploaded"] is True
+    assert changed["id"] == first["id"]
+    assert changed["digest"] != first["digest"]
+    assert [a["name"] for a in parameters.list_assets(c1.id)] == ["drv.jar"]
+
+
+def test_ownership_map_reports_provided(fix_context):
+    """User-set parameters are reported as not provided."""
+    c1 = fix_context.generate()
+    param = parameters.prepare_parameter("Plain", "v")
+    parameters.upsert_parameter_to_context(c1, param)
+
+    hierarchy = parameters.get_parameter_context_hierarchy(c1.id)
+    assert [p["provided"] for p in hierarchy["parameters"]] == [False]
+    assert parameters.get_parameter_ownership_map(c1.id)["Plain"]["provided"] is False
+
+
 def test_list_assets(fix_context):
     """Test listing assets in a parameter context."""
 
